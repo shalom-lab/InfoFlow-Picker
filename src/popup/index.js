@@ -102,12 +102,27 @@ async function init() {
   
   await Promise.all([loadSavedFormState(), loadSourceUrl()]);
   loadSettingsForm(settings);
-  await refreshSyncStatus();
-  browser.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.syncQueue) return;
+  browser.runtime.onMessage.addListener((message) => {
+    if (message?.type !== 'QUEUE_CHANGED') return;
     refreshSyncStatus().catch((err) => console.error('Sync status refresh failed:', err));
   });
 
+  browser.runtime.sendMessage({ type: 'KICK_SYNC' }).catch(console.error);
+  refreshSyncStatus();
+  document.getElementById('picker-btn').addEventListener('click', async () => {
+    try {
+      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+      const { enabled } = await sendToContentScript(tab.id, {
+        type: 'TOGGLE_PICKER', label: t(currentLanguage, 'quickButton'),
+      });
+      await browser.tabs.sendMessage(tab.id, {
+        type: 'QUICK_RESULT', text: t(currentLanguage, enabled ? 'pickerOn' : 'pickerOff'),
+      });
+      window.close();
+    } catch {
+      setStatus('pickerUnsupported', 'error');
+    }
+  });
   optionsBtn.addEventListener('click', toggleView);
   saveBtn.addEventListener('click', handleSave);
   saveSettingsBtn.addEventListener('click', handleSaveSettings);
@@ -170,6 +185,7 @@ function toggleView() {
 }
 
 function applyTranslations() {
+  document.getElementById('picker-btn').title = t(currentLanguage, 'pickerToggle');
   document.getElementById('title').textContent = t(currentLanguage, 'appTitle');
   document.getElementById('content-label').textContent = t(
     currentLanguage,
@@ -1350,7 +1366,7 @@ async function renderSyncQueue(summary) {
       currentLanguage,
       isDone ? 'syncQueueDismiss' : 'syncQueueCancel',
     );
-    actions.appendChild(cancelBtn);
+    if (item.status !== 'uploading') actions.appendChild(cancelBtn);
 
     if (imageSources.length) {
       row.append(thumbs, meta, actions);

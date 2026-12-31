@@ -3,6 +3,12 @@
   "name": "InfoFlow Picker",
   "description": "Extract highlighted knowledge and sync it to GitHub with categories.",
   "version": "0.0.0",
+  "commands": {
+    "quick-save": {
+      "suggested_key": { "default": "Alt+S" },
+      "description": "快速保存选中文本 / Quick save selection"
+    }
+  },
   "permissions": [
     "storage",
     "contextMenus",

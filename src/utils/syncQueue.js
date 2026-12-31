@@ -1,5 +1,5 @@
 import browser from 'webextension-polyfill';
-import { deleteSyncImages } from './syncImages.js';
+import { syncTransaction } from './syncImages.js';
 
 export const SYNC_QUEUE_KEY = 'syncQueue';
 export const SYNC_ALARM_NAME = 'infoflow-sync-queue';
@@ -25,14 +25,47 @@ export const KEEP_DONE = 10;
  * }} SyncQueueItem
  */
 
-export async function getSyncQueue() {
-  const { [SYNC_QUEUE_KEY]: queue } = await browser.storage.local.get(SYNC_QUEUE_KEY);
-  return Array.isArray(queue) ? queue : [];
+let migration;
+
+async function migrateQueue() {
+  const legacy = (await browser.storage.local.get(SYNC_QUEUE_KEY))[SYNC_QUEUE_KEY];
+  if (!Array.isArray(legacy)) return;
+  await syncTransaction(['jobs', 'meta'], 'readwrite', (tx) => {
+    const meta = tx.objectStore('meta');
+    const check = meta.get('migratedV1');
+    check.onsuccess = () => {
+      // A crash after commit but before local.remove must not resurrect old jobs.
+      if (check.result) return;
+      for (const item of legacy) tx.objectStore('jobs').add(item);
+      meta.put(true, 'migratedV1');
+    };
+  });
+  await browser.storage.local.remove(SYNC_QUEUE_KEY);
 }
 
-async function setSyncQueue(queue) {
-  await browser.storage.local.set({ [SYNC_QUEUE_KEY]: queue });
-  await updateSyncBadge(queue);
+async function jobsTransaction(mode, run, extra = []) {
+  migration ??= migrateQueue().catch((error) => { migration = null; throw error; });
+  await migration;
+  const result = await syncTransaction(['jobs', ...extra], mode, (tx, done) =>
+    run(tx.objectStore('jobs'), done, tx));
+  if (mode === 'readwrite' && result) {
+    browser.runtime.sendMessage({ type: 'QUEUE_CHANGED' }).catch(() => {});
+  }
+  return result;
+}
+
+export async function getSyncQueue() {
+  return jobsTransaction('readonly', (jobs, done) => {
+    const request = jobs.getAll();
+    request.onsuccess = () => done(request.result.sort((a, b) => a.createdAt - b.createdAt));
+  });
+}
+
+export async function getLastCategory() {
+  return jobsTransaction('readonly', (_, done, tx) => {
+    const request = tx.objectStore('meta').get('lastCategory');
+    request.onsuccess = () => done(request.result);
+  }, ['meta']);
 }
 
 export function createSyncItem(payload) {
@@ -54,89 +87,66 @@ export function createSyncItem(payload) {
 }
 
 /** Persist job before any network upload — data survives popup close / SW sleep. */
-export async function enqueueSync(payload) {
-  const item = createSyncItem(payload);
-  const queue = await getSyncQueue();
-  queue.push(item);
-  await setSyncQueue(queue);
-  return item;
+export async function enqueueSync(payload, fields = {}) {
+  const item = { ...createSyncItem(payload), ...fields };
+  return jobsTransaction('readwrite', (jobs, done, tx) => {
+    jobs.add(item);
+    tx.objectStore('meta').put(payload.category, 'lastCategory');
+    done(item);
+  }, ['meta']);
 }
 
-export async function updateSyncItem(id, patch) {
-  const queue = await getSyncQueue();
-  const index = queue.findIndex((item) => item.id === id);
-  if (index < 0) return null;
-  queue[index] = {
-    ...queue[index],
-    ...patch,
-    updatedAt: Date.now(),
-  };
-  await setSyncQueue(queue);
-  return queue[index];
+function editItem(id, edit, extra) {
+  return jobsTransaction('readwrite', (jobs, done, tx) => {
+    const request = jobs.get(id);
+    request.onsuccess = () => {
+      const item = request.result;
+      if (!item) return;
+      done(edit(item, jobs, tx));
+    };
+  }, extra);
 }
 
-/**
- * Mark upload complete, drop binary payloads, keep a GitHub link, prune older dones.
- * Mirrors doubao-download’s KEEP_DONE + result url pattern.
- */
-export async function completeSyncItem(id, { resultUrl, repo, imageCount = 0, message } = {}) {
-  const queue = await getSyncQueue();
-  const index = queue.findIndex((item) => item.id === id);
-  if (index < 0) return null;
+export function updateSyncItem(id, patch, accept = () => true) {
+  return editItem(id, (item, jobs) => {
+    if (!accept(item)) return;
+    const next = { ...item, ...patch, updatedAt: Date.now() };
+    jobs.put(next);
+    return next;
+  });
+}
 
-  const item = queue[index];
-  const images = item.payload?.images || [];
-  try {
-    await deleteSyncImages(images);
-  } catch (error) {
-    console.warn('Done-item image cleanup failed:', error);
+function releaseImages(item, tx) {
+  for (const image of item.payload?.images || []) {
+    if (image.storageId) tx.objectStore('images').delete(image.storageId);
   }
-
-  const lightPayload = {
-    ...item.payload,
-    image: null,
-    images: [],
-  };
-
-  queue[index] = {
-    ...item,
-    status: 'done',
-    lastError: null,
-    message: message || '上传完成',
-    nextAttempt: 0,
-    resultUrl: resultUrl || null,
-    repo: repo || null,
-    imageCount: imageCount || images.length || 0,
-    payload: lightPayload,
-    updatedAt: Date.now(),
-  };
-
-  const pruned = pruneDoneItems(queue);
-  await setSyncQueue(pruned);
-  return pruned.find((row) => row.id === id) ?? null;
 }
 
-function pruneDoneItems(queue) {
-  const done = queue
-    .filter((item) => item.status === 'done')
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  if (done.length <= KEEP_DONE) return queue;
-
-  const dropIds = new Set(done.slice(KEEP_DONE).map((item) => item.id));
-  return queue.filter((item) => !dropIds.has(item.id));
+export function completeSyncItem(id, { resultUrl, repo, imageCount = 0, message } = {}) {
+  return editItem(id, (item, jobs, tx) => {
+    releaseImages(item, tx);
+    const next = {
+      ...item, status: 'done', lastError: null, nextAttempt: 0,
+      message, resultUrl, repo, imageCount, updatedAt: Date.now(),
+      payload: { ...item.payload, image: null, images: [] },
+    };
+    jobs.put(next);
+    const finished = jobs.index('status').getAll('done');
+    finished.onsuccess = () => {
+      const recent = finished.result.sort((a, b) => b.updatedAt - a.updatedAt);
+      for (const old of recent.slice(KEEP_DONE)) jobs.delete(old.id);
+    };
+    return next;
+  }, ['images']);
 }
 
-export async function removeSyncItem(id) {
-  const queue = await getSyncQueue();
-  const next = queue.filter((item) => item.id !== id);
-  await setSyncQueue(next);
-  const removed = queue.find((item) => item.id === id);
-  try {
-    await deleteSyncImages(removed?.payload?.images || []);
-  } catch (error) {
-    console.warn('Queued image cleanup failed:', error);
-  }
-  return next;
+export function removeSyncItem(id, accept = () => true) {
+  return editItem(id, (item, jobs, tx) => {
+    if (item.status === 'uploading' || !accept(item)) return;
+    releaseImages(item, tx);
+    jobs.delete(id);
+    return true;
+  }, ['images']);
 }
 
 /** Items ready to run now (respects backoff after failures). */
@@ -199,7 +209,8 @@ export async function updateSyncBadge(queue) {
 export async function scheduleSyncAlarm(delayInMinutes = 0.5) {
   if (!browser.alarms?.create) return;
   try {
-    await browser.alarms.clear(SYNC_ALARM_NAME);
+    const alarm = await browser.alarms.get(SYNC_ALARM_NAME);
+    if (alarm && alarm.scheduledTime <= Date.now() + delayInMinutes * 60_000) return;
     await browser.alarms.create(SYNC_ALARM_NAME, {
       delayInMinutes: Math.max(delayInMinutes, 0.1),
     });

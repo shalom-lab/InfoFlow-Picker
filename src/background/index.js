@@ -1,3 +1,4 @@
+import { commitFiles, encodeBytes } from './githubBatch.js';
 import { imageExtension } from '../utils/optimizeImage.js';
 import { resolveImageArrayBuffer } from '../utils/imagePayload.js';
 import browser from 'webextension-polyfill';
@@ -9,6 +10,7 @@ import {
   SYNC_ALARM_NAME,
   MAX_SYNC_ATTEMPTS,
   enqueueSync,
+  getLastCategory,
   getSyncQueue,
   getSyncSummary,
   updateSyncItem,
@@ -16,7 +18,6 @@ import {
   completeSyncItem,
   pickRunnableItems,
   scheduleSyncAlarm,
-  nextRetryDelayMinutes,
   nextRetryDelayMs,
   updateSyncBadge,
 } from '../utils/syncQueue.js';
@@ -25,7 +26,7 @@ function tSync(locale, key, vars = null) {
   let text = t(locale || DEFAULT_LANGUAGE, key);
   if (vars) {
     for (const [name, value] of Object.entries(vars)) {
-      text = text.replace(new RegExp(`\\{${name}\\}`, 'g'), String(value));
+      text = text.replaceAll('{' + name + '}', () => String(value));
     }
   }
   return text;
@@ -34,13 +35,67 @@ function tSync(locale, key, vars = null) {
 const CONTEXT_MENU_ID = 'infoflow-extract';
 
 let syncProcessing = false;
+let syncRequested = false;
+const QUICK_PREFIX = 'quick:';
+const UNDO_MS = 5000;
+
+browser.commands.onCommand.addListener(handleCommand);
+
+async function handleCommand(command, tab) {
+  if (command !== 'quick-save') return;
+  const active = tab?.id ? tab : (await browser.tabs.query({ active: true, currentWindow: true }))[0];
+  if (active?.id) await quickSave(active);
+}
+
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'sync' || !changes.infoflowSettingsSync) return;
+  setupContextMenu().catch(console.error);
+});
+
+async function quickSave(tab, selected, requestedCategory) {
+  const [settings, selection] = await Promise.all([
+    getSettings(),
+    selected == null
+      ? sendToContentScript(tab.id, { type: 'GET_SELECTION' }).then((r) => r?.text).catch(() => '')
+      : selected,
+  ]);
+  const locale = settings.language;
+  const notify = async (key, params = {}, job) => {
+    try {
+      const send = selected == null ? browser.tabs.sendMessage.bind(browser.tabs) : sendToContentScript;
+      await send(tab.id, {
+        type: 'QUICK_RESULT', text: tSync(locale, key, params),
+        id: job?.id, until: job?.until, undo: tSync(locale, 'quickUndo'),
+        expired: tSync(locale, 'quickExpired'), undone: tSync(locale, 'quickUndone'),
+      });
+    } catch {
+      // Restricted browser pages cannot host the toast.
+      if (!job) {
+        const action = browser.action ?? browser.browserAction;
+        await action.setBadgeText({ tabId: tab.id, text: '!' }).catch(() => {});
+        setTimeout(() => action.setBadgeText({ tabId: tab.id, text: null }).catch(() => {}), 2500);
+      }
+    }
+  };
+  try {
+    if (!selection?.trim()) return notify('quickEmpty');
+    const last = requestedCategory || await getLastCategory();
+    const category = settings.categories.includes(last) ? last : settings.categories[0];
+    if (!category) return notify('quickSettings');
+    const job = await enqueueSaveSelection({ content: selection, category, url: tab.url || '' }, tab.id, settings);
+    return notify('quickSaved', { category }, job);
+  } catch (error) {
+    return notify(/Missing GitHub/.test(error.message) ? 'quickSettings' : 'quickFailed');
+  }
+}
 
 browser.runtime.onInstalled.addListener(() => {
-  setupContextMenu();
+  setupContextMenu().catch(console.error);
   processSyncQueue().catch((err) => console.error('Initial sync failed:', err));
 });
 
 browser.runtime.onStartup?.addListener(() => {
+  setupContextMenu().catch(console.error);
   processSyncQueue().catch((err) => console.error('Startup sync failed:', err));
 });
 
@@ -52,22 +107,39 @@ if (browser.alarms?.onAlarm) {
   });
 }
 
-async function setupContextMenu() {
+let menuUpdate = Promise.resolve();
+function setupContextMenu() {
+  menuUpdate = menuUpdate.catch(() => {}).then(rebuildContextMenu);
+  return menuUpdate;
+}
+
+async function rebuildContextMenu() {
   try {
     await browser.contextMenus.removeAll();
   } catch {
     // ignore
   }
 
+  const { categories, language } = await getSettings();
   browser.contextMenus.create({
-    id: CONTEXT_MENU_ID,
-    title: 'InfoFlow Picker',
-    contexts: ['selection', 'image'],
+    id: CONTEXT_MENU_ID, title: 'InfoFlow Picker', contexts: ['image'],
   });
+  browser.contextMenus.create({
+    id: 'edit-selection', title: tSync(language, 'quickEdit'), contexts: ['selection'],
+  });
+  for (const name of new Set(categories)) {
+    browser.contextMenus.create({
+      id: QUICK_PREFIX + name, contexts: ['selection'],
+      title: tSync(language, 'quickMenu', { category: name }),
+    });
+  }
 }
 
 browser.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== CONTEXT_MENU_ID) return;
+  if (String(info.menuItemId).startsWith(QUICK_PREFIX) && tab?.id) {
+    return quickSave(tab, info.selectionText, info.menuItemId.slice(QUICK_PREFIX.length));
+  }
+  if (![CONTEXT_MENU_ID, 'edit-selection'].includes(info.menuItemId)) return;
   
   // 处理图片右键
   if (info.mediaType === 'image' && info.srcUrl) {
@@ -100,7 +172,7 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
     }
 
     await browser.storage.local.set({ [PENDING_CAPTURE_KEY]: pendingCapture });
-    await browser.action.openPopup?.().catch(() => {});
+    await (browser.action ?? browser.browserAction).openPopup?.().catch(() => {});
     return;
   }
   
@@ -114,23 +186,30 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
       capturedAt: Date.now(),
     },
   });
-  await browser.action.openPopup?.().catch(() => {});
+  await (browser.action ?? browser.browserAction).openPopup?.().catch(() => {});
 });
 
-browser.runtime.onMessage.addListener((message) => {
+browser.runtime.onMessage.addListener((message, sender) => {
+  if (message?.type === 'QUICK_SELECTION' && sender.tab?.id) {
+    return quickSave(sender.tab, message.text);
+  }
+  if (message?.type === 'UNDO_QUICK' && sender.tab?.id) {
+    return removeSyncItem(message.id, (item) =>
+      item.quickTab === sender.tab.id && item.status === 'pending' && !item.attempts
+    ).then(async (removed) => {
+      await updateSyncBadge();
+      return Boolean(removed);
+    });
+  }
   if (message?.type === 'SAVE_SELECTION') {
     return enqueueSaveSelection(message.payload);
   }
   if (message?.type === 'GET_SYNC_STATUS') {
-    // Popup open / poll: wake any runnable jobs without blocking the status reply path.
-    processSyncQueue().catch((err) => console.error('Sync kick failed:', err));
     return getSyncSummary();
   }
   if (message?.type === 'KICK_SYNC') {
-    return (async () => {
-      await processSyncQueue();
-      return getSyncSummary();
-    })();
+    processSyncQueue().catch(console.error);
+    return getSyncSummary();
   }
   if (message?.type === 'RETRY_SYNC') {
     return (async () => {
@@ -139,17 +218,17 @@ browser.runtime.onMessage.addListener((message) => {
       const queue = await getSyncQueue();
       // Do not touch in-flight "uploading" items — resetting them races the worker.
       for (const item of queue) {
-        if (item.status === 'failed' || item.status === 'pending') {
+        if (item.status === 'failed' || (item.status === 'pending' && !item.quickTab)) {
           await updateSyncItem(item.id, {
             status: 'pending',
             attempts: 0,
             lastError: null,
             nextAttempt: 0,
             message: tSync(locale, 'syncMsgRetryWait'),
-          });
+          }, (row) => row.status === item.status);
         }
       }
-      await processSyncQueue();
+      processSyncQueue().catch(console.error);
       return getSyncSummary();
     })();
   }
@@ -159,7 +238,7 @@ browser.runtime.onMessage.addListener((message) => {
       const locale = settings.language || DEFAULT_LANGUAGE;
       const queue = await getSyncQueue();
       const item = queue.find((row) => row.id === message.id);
-      if (!item || (item.status !== 'failed' && item.status !== 'pending')) {
+      if (!item || item.status !== 'failed') {
         return getSyncSummary();
       }
       await updateSyncItem(item.id, {
@@ -168,14 +247,15 @@ browser.runtime.onMessage.addListener((message) => {
         lastError: null,
         nextAttempt: 0,
         message: tSync(locale, 'syncMsgRetryWait'),
-      });
-      await processSyncQueue();
+      }, (row) => row.status === item.status);
+      processSyncQueue().catch(console.error);
       return getSyncSummary();
     })();
   }
   if (message?.type === 'CANCEL_SYNC_ITEM' && message.id) {
     return (async () => {
       await removeSyncItem(message.id);
+      await updateSyncBadge();
       return getSyncSummary();
     })();
   }
@@ -183,29 +263,27 @@ browser.runtime.onMessage.addListener((message) => {
 });
 
 /** Validate + persist locally, return immediately; upload continues in background. */
-async function enqueueSaveSelection(payload) {
+async function enqueueSaveSelection(payload, quickTab = null, currentSettings) {
   const normalized = normalizeSavePayload(payload);
-  const settings = await assertGithubSettings();
-  const locale = settings.language || DEFAULT_LANGUAGE;
-
-  const item = await enqueueSync(normalized);
-  const imageCount = Array.isArray(normalized.images) ? normalized.images.length : 0;
-  await updateSyncItem(item.id, {
-    repo: `${settings.github.owner}/${settings.github.repo}`,
-    imageCount,
-    message: imageCount > 0
-      ? tSync(locale, 'syncMsgQueuedImages', { n: imageCount })
-      : tSync(locale, 'syncMsgQueued'),
+  const settings = await assertGithubSettings(currentSettings);
+  const { owner, repo, branch } = settings.github;
+  const uploadPlan = buildUploadPlan(normalized, settings);
+  const imageCount = normalized.images.length;
+  // Arm recovery before acknowledging the durable write, even if the worker dies.
+  await scheduleSyncAlarm();
+  const until = quickTab ? Date.now() + UNDO_MS : 0;
+  const item = await enqueueSync({ ...normalized, uploadPlan }, {
+    repo: owner + '/' + repo, branch, imageCount, quickTab, nextAttempt: until,
+    message: imageCount
+      ? tSync(settings.language, 'syncMsgQueuedImages', { n: imageCount })
+      : tSync(settings.language, 'syncMsgQueued'),
   });
-  // Kick upload without blocking the popup response path beyond enqueue.
-  processSyncQueue().catch((err) => console.error('Sync queue error:', err));
-  await scheduleSyncAlarm(0.2);
-
-  return {
-    ok: true,
-    queued: true,
-    id: item.id,
-  };
+  const kick = () => processSyncQueue().catch((err) => console.error('Sync queue error:', err));
+  if (quickTab) {
+    setTimeout(kick, Math.max(0, until - Date.now()));
+    updateSyncBadge().catch(console.error);
+  } else kick();
+  return { ok: true, queued: true, id: item.id, until };
 }
 
 function normalizeSavePayload(payload) {
@@ -240,8 +318,8 @@ function normalizeSavePayload(payload) {
   };
 }
 
-async function assertGithubSettings() {
-  const settings = await getSettings();
+async function assertGithubSettings(currentSettings) {
+  const settings = currentSettings ?? await getSettings();
   const missing = [];
   if (!settings.github.token || settings.github.token.trim() === '') {
     missing.push('token');
@@ -266,25 +344,25 @@ async function assertGithubSettings() {
   return settings;
 }
 
-/** How long an "uploading" item may sit before we treat the SW as killed mid-flight. */
-const STUCK_UPLOADING_MS = 90 * 1000;
-
 async function processSyncQueue() {
-  if (syncProcessing) return;
+  if (syncProcessing) {
+    syncRequested = true;
+    return;
+  }
   syncProcessing = true;
-
   try {
     const settingsForLocale = await getSettings();
     const locale = settingsForLocale.language || DEFAULT_LANGUAGE;
 
-    // Only reclaim items left "uploading" after an MV3 SW kill — not mid-flight peers.
-    const now = Date.now();
+    // There is only one active consumer. Leftover uploads belong to a previous run.
     const queue = await getSyncQueue();
     for (const item of queue) {
-      if (item.status === 'uploading' && now - (item.updatedAt || 0) >= STUCK_UPLOADING_MS) {
+      if (item.status === 'uploading') {
         await updateSyncItem(item.id, {
           status: 'pending',
           nextAttempt: 0,
+          attempts: Math.max(0, (item.attempts || 1) - 1),
+          started: true,
           message: tSync(locale, 'syncMsgInterrupted'),
         });
       }
@@ -313,6 +391,7 @@ async function processSyncQueue() {
         break;
       }
 
+      await scheduleSyncAlarm();
       let settings;
       try {
         settings = await assertGithubSettings();
@@ -338,20 +417,27 @@ async function processSyncQueue() {
       const payload = { ...next.payload, uploadPlan };
       const attempts = (next.attempts || 0) + 1;
 
-      await updateSyncItem(next.id, {
+      const claimed = await updateSyncItem(next.id, {
         status: 'uploading',
         attempts,
+        started: true,
         payload,
         lastError: null,
         nextAttempt: 0,
-        repo: `${settings.github.owner}/${settings.github.repo}`,
+        branch: next.branch || settings.github.branch,
+        repo: next.repo || `${settings.github.owner}/${settings.github.repo}`,
         imageCount: Array.isArray(payload.images) ? payload.images.length : 0,
         message: tSync(locale, 'syncMsgConnecting'),
-      });
+      }, (row) => pickRunnableItems([row]).length > 0);
+      if (!claimed) continue; // canceled while resolving settings
 
       try {
+        if (claimed.repo !== settings.github.owner + '/' + settings.github.repo ||
+            (claimed.branch && claimed.branch !== settings.github.branch)) {
+          throw new Error(tSync(locale, 'syncTargetChanged'));
+        }
         await uploadSelectionToGitHub(payload, settings, {
-          locale,
+          locale, retry: Boolean(next.started || next.attempts),
           onProgress: async (message) => {
             await updateSyncItem(next.id, { message, status: 'uploading' });
           },
@@ -386,7 +472,7 @@ async function processSyncQueue() {
             ? tSync(locale, 'syncMsgFailRetry', { hint })
             : tSync(locale, 'syncMsgFailGiveUp', { hint }),
         });
-        if (earliestBackoffMs == null || delayMs < earliestBackoffMs) {
+        if (willRetry && (earliestBackoffMs == null || delayMs < earliestBackoffMs)) {
           earliestBackoffMs = delayMs;
         }
         // Continue with other pending items — do not stall the whole queue.
@@ -395,15 +481,14 @@ async function processSyncQueue() {
 
     if (earliestBackoffMs != null) {
       await scheduleSyncAlarm(Math.max(earliestBackoffMs / 60_000, 0.1));
-    } else {
-      const summary = await getSyncSummary();
-      if (summary.pending > 0 || summary.failed > 0) {
-        await scheduleSyncAlarm(nextRetryDelayMinutes(1));
-      }
     }
     await updateSyncBadge();
   } finally {
     syncProcessing = false;
+    if (syncRequested) {
+      syncRequested = false;
+      processSyncQueue().catch(console.error);
+    }
   }
 }
 
@@ -481,7 +566,7 @@ function buildUploadPlan(payload, settings) {
   };
 }
 
-async function uploadSelectionToGitHub(payload, settings, { onProgress, locale } = {}) {
+async function uploadSelectionToGitHub(payload, settings, { onProgress, locale, retry = false } = {}) {
   locale = locale || DEFAULT_LANGUAGE;
   const report = async (message) => {
     if (typeof onProgress === 'function') {
@@ -517,20 +602,6 @@ async function uploadSelectionToGitHub(payload, settings, { onProgress, locale }
   const { safeCategory, imagePaths, jsonPath, mdPath, savedAt } = plan;
   const imagePath = imagePaths[primaryUploadIndex] ?? imagePaths[0] ?? null;
   const recordSavedAt = savedAt || new Date().toISOString();
-
-  // Serial uploads: GitHub Contents API commits against the branch tip; parallel
-  // PUTs race and surface as 409 "is at X but expected Y" even for different paths.
-  const imageTotal = imagesToUpload.length;
-  for (let index = 0; index < imageTotal; index++) {
-    await report(tSync(locale, 'syncMsgUploadImage', { current: index + 1, total: imageTotal }));
-    const imageArrayBuffer = await resolveImageArrayBuffer(imagesToUpload[index]);
-    await uploadToGitHub({
-      filePath: imagePaths[index],
-      content: imageArrayBuffer,
-      settings: resolvedSettings,
-      isBinary: true,
-    });
-  }
 
   const relativeImagePaths = toRelativeImagePaths(imagePaths, safeCategory);
   const relativeImagePath = relativeImagePaths[primaryUploadIndex] ?? relativeImagePaths[0] ?? null;
@@ -594,11 +665,22 @@ async function uploadSelectionToGitHub(payload, settings, { onProgress, locale }
     }
   }
 
-  for (const { filePath, content: fileContent } of uploads) {
-    const name = filePath.split('/').pop() || filePath;
-    await report(tSync(locale, 'syncMsgUploadFile', { name }));
-    await uploadToGitHub({ filePath, content: fileContent, settings: resolvedSettings });
+  async function* captureFiles() {
+    for (const [index, image] of imagesToUpload.entries()) {
+      yield { filePath: imagePaths[index], content: await resolveImageArrayBuffer(image), isBinary: true };
+    }
+    yield* uploads;
   }
+
+  const count = imagesToUpload.length + uploads.length;
+  await commitFiles(captureFiles(), {
+    settings: resolvedSettings, count, retry, blobSha: gitBlobSha,
+    progress: () => report(tSync(locale, 'syncBatch', { n: count })),
+    put: async ({ filePath, content, isBinary }) => {
+      await report(tSync(locale, 'syncMsgUploadFile', { name: filePath.split('/').pop() }));
+      await uploadToGitHub({ filePath, content, isBinary, settings: resolvedSettings });
+    },
+  });
 
   return { ok: true };
 }
@@ -722,9 +804,7 @@ async function uploadToGitHub({
   let contentSha = cachedContentSha;
   if (!encodedContent || !contentSha) {
     if (isBinary) {
-      console.log('Encoding binary content, ArrayBuffer size:', content.byteLength);
       encodedContent = base64EncodeBinary(content);
-      console.log('Base64 encoded length:', encodedContent.length);
       if (!encodedContent || encodedContent.length === 0) {
         throw new Error('Failed to encode binary content to base64');
       }
@@ -881,21 +961,9 @@ function buildContent(format, { category, content, url, notes, imagePath, imageP
 }
 
 function base64Encode(text) {
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(text);
-  let binary = '';
-  bytes.forEach((b) => {
-    binary += String.fromCharCode(b);
-  });
-  return btoa(binary);
+  return encodeBytes(new TextEncoder().encode(text));
 }
 
 function base64EncodeBinary(arrayBuffer) {
-  const bytes = new Uint8Array(arrayBuffer);
-  let binary = '';
-  bytes.forEach((b) => {
-    binary += String.fromCharCode(b);
-  });
-  return btoa(binary);
+  return encodeBytes(new Uint8Array(arrayBuffer));
 }
-

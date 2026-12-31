@@ -1,24 +1,53 @@
-// Separate from draft images: clearing/editing a draft must never delete queued bytes.
+// Queue rows and their image bytes share one transaction on completion/cancel.
 const DB_NAME = 'infoflow-picker-sync-images';
+let connection;
 
-async function withStore(mode, operation) {
-  const db = await new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('images');
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
+function openDatabase() {
+  if (!connection) connection = new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 2);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains('images')) db.createObjectStore('images');
+      const jobs = db.createObjectStore('jobs', { keyPath: 'id' });
+      jobs.createIndex('status', 'status');
+      db.createObjectStore('meta');
+    };
+    request.onerror = () => {
+      connection = null;
+      reject(request.error);
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => { db.close(); connection = null; };
+      db.onclose = () => { connection = null; };
+      resolve(db);
+    };
   });
-  try {
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction('images', mode);
-      const request = operation(tx.objectStore('images'));
-      tx.oncomplete = () => resolve(request?.result);
-      tx.onerror = () => reject(tx.error || new Error('Image storage failed'));
-      tx.onabort = () => reject(tx.error || new Error('Image storage aborted'));
-    });
-  } finally {
-    db.close();
-  }
+  return connection;
+}
+
+// Schedule requests synchronously or inside IDB callbacks. Resolve only on commit.
+export async function syncTransaction(stores, mode, run) {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, mode, { durability: 'strict' });
+    let result;
+    tx.oncomplete = () => resolve(result);
+    tx.onabort = () => reject(tx.error || new Error('Storage transaction aborted'));
+    try {
+      run(tx, (value) => { result = value; });
+    } catch (error) {
+      tx.abort();
+      reject(error);
+    }
+  });
+}
+
+function withStore(mode, operation) {
+  return syncTransaction(['images'], mode, (tx, done) => {
+    const request = operation(tx.objectStore('images'));
+    if (request) request.onsuccess = () => done(request.result);
+  });
 }
 
 export async function putSyncImage(blob) {

@@ -1,3 +1,4 @@
+import { showQuickResult, togglePicker } from './quickCapture.js';
 import browser from 'webextension-polyfill';
 import { getImageGroup } from './imageGroup.js';
 
@@ -5,6 +6,11 @@ if (!globalThis.__infoflowPickerContentInit) {
   globalThis.__infoflowPickerContentInit = true;
 
   browser.runtime.onMessage.addListener(async (message) => {
+    if (message?.type === 'QUICK_RESULT') {
+      showQuickResult(message);
+      return { ok: true };
+    }
+    if (message?.type === 'TOGGLE_PICKER') return { enabled: togglePicker(message.label) };
     if (message?.type === 'PING') {
       return { ok: true };
     }

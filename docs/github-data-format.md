@@ -1,20 +1,12 @@
 # GitHub 采集数据格式规范
 
-本文记录 InfoFlow Picker 0.2.8 当前实现写入 GitHub 的文件结构与内容格式，供后续开发、数据读取和导入使用。依据为 `src/background/index.js` �?`src/utils/storage.js`，核对日期为 2026-09-30�?
+0.3.0 延续 0.2.11 的目录、文件名、图片内容和文档格式。下方的相对图片路径、主图顺序和七个 JSON 字段都是读取端可依赖的约定。
 
 ## 1. 项目与数据流
 
-InfoFlow Picker 是一个浏览器扩展，支持采集网页选中文本、右键图片、本地选择或粘贴的图片，并填写分类、来源链接和备注�?
+选区或弹窗 → 本地持久队列 → GitHub → 最近 10 条完成记录。快捷采集有 5 秒撤销时间。入队成功仅代表本地已保存。扩展后台会在联网重试或重启后继续处理。
 
-- `src/content/`：获取页面内容和图片组�?
-- `src/popup/`：编辑采集内容、选择多图、管理草稿和提交保存�?
-- `src/options/`：配�?GitHub 目标、分类、语言和输出格式�?
-- `src/utils/draft.js`、`draftImages.js`：保存草稿及图片数据；草稿图片二进制存入 IndexedDB�?
-- `src/utils/syncQueue.js`：将保存任务和图片引用持久化到浏览器本地存储，并管理状态、重试与徽标；`syncImages.js` 将待上传图片二进制独立存�?IndexedDB�?
-- `src/background/index.js`：校验输入、生成固定上传路径、上传图片和数据文件�?
-- `scripts/build.mjs`：使�?esbuild 构建 Chrome Manifest V3 �?Firefox Manifest V2 扩展�?
-
-保存流程：采�?�?编辑 �?本地队列 �?后台上传图片 �?上传 JSON / Markdown �?成功后移除队列任务。入队成功不代表 GitHub 上传已经完成�?
+0.3.0 把本地任务从 `storage.local.syncQueue` 迁移到原图片 IndexedDB 的 `jobs` 表，事务提交后才清除旧键。图片字节继续保存在 `images` 表，任务完成或取消时与任务状态一起更新。上传目标、重试次数和最近分类等状态不写入 GitHub。
 
 ## 2. 输入与输出选择
 
@@ -60,7 +52,7 @@ infoflow-data/Images/Insight/2026-09-30T04-05-06-789Z-abc123-0.png
 {
   "category": "Insight",
   "url": "https://example.com/article",
-  "content": "采集的正文内容�?,
+  "content": "采集的正文内容",
   "notes": "个人备注�?,
   "image": "../Images/Insight/2026-09-30T04-05-06-789Z-abc123-1.png",
   "images": [
@@ -160,21 +152,11 @@ JSON �?`image`、`images` �?Markdown 图片链接均相对于数据文件所
 
 ## 7. GitHub 写入行为
 
-当前代码通过 GitHub Contents API 逐文件上传。文本先编码�?UTF-8，再转为 Base64；图片直接将二进制转�?Base64�?
+一般情况下，一条多文件记录查询一次分支头，再通过 GitHub GraphQL `createCommitOnBranch` 把所有图片和文档写入同一个提交。以最后一个文档路径生成提交标题。分支头变更会重新查询和重试，重试期间复用原路径与时间。
 
-每个文件写入时的提交信息为：
+单文件、原始内容合计超过 12 MiB、超过 100 个文件、目标分支尚不存在或批量接口明确拒绝请求体大小等情况，使用兼容的 Contents API 逐文件串行上传。12 MiB 和 100 个文件是插件的本地限制。逐文件模式下，读者应允许暂时缺少配套文件。
 
-```text
-InfoFlow: {filePath}
-```
-
-例如�?
-
-```text
-InfoFlow: infoflow-data/Insight/2026-09-30T04-05-06-789Z-abc123.json
-```
-
-上传前查询目标分支上的文�?SHA，存在则携带 SHA 更新；若远端 blob SHA 与本地内容一致则跳过 PUT。同一条记录内的图片与 JSON/Markdown 按顺序串行上传，并对 409/422 做指数退避重试，以降�?Contents API 分支 tip 竞态。一条采集记录仍不是原子提交：图片成功后数据文件仍可能失败。读取端应允许暂时缺少部分配套文件�?
+提交响应丢失后，批量模式重试时比对所有目标文件的 Git 对象 ID，全部相同则跳过；逐文件模式按文件比对。失败任务保留在本地，达到自动重试上限后可在弹窗手动重试。
 
 ## 8. 与旧 README 示例的差异及维护要求
 

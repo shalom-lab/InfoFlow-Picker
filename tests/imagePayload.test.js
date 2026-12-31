@@ -154,7 +154,10 @@ test('mixed images reach the GitHub upload boundary and metadata references the 
   const context = vm.createContext({
     resolveImageArrayBuffer,
     imageExtension,
-    uploadToGitHub: async (upload) => uploads.push(upload),
+    gitBlobSha: () => assert.fail('unexpected hash'),
+    commitFiles: async (source) => {
+      for await (const file of source) uploads.push(file);
+    },
     DEFAULT_LANGUAGE: 'zh',
     tSync: (_locale, key, vars = {}) => {
       if (key === 'syncMsgUploadImage') return `upload ${vars.current}/${vars.total}`;
