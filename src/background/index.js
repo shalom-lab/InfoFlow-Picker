@@ -1,3 +1,4 @@
+import { isRecentDuplicate } from '../utils/capture.js';
 import { commitFiles, encodeBytes } from './githubBatch.js';
 import { imageExtension } from '../utils/optimizeImage.js';
 import { resolveImageArrayBuffer } from '../utils/imagePayload.js';
@@ -83,7 +84,7 @@ async function quickSave(tab, selected, requestedCategory) {
     const category = settings.categories.includes(last) ? last : settings.categories[0];
     if (!category) return notify('quickSettings');
     const job = await enqueueSaveSelection({ content: selection, category, url: tab.url || '' }, tab.id, settings);
-    return notify('quickSaved', { category }, job);
+    return notify(job.duplicate ? 'quickDuplicate' : 'quickSaved', { category }, job);
   } catch (error) {
     return notify(/Missing GitHub/.test(error.message) ? 'quickSettings' : 'quickFailed');
   }
@@ -201,6 +202,13 @@ browser.runtime.onMessage.addListener((message, sender) => {
       return Boolean(removed);
     });
   }
+  if (message?.type === 'UNDO_POPUP' && sender.url === browser.runtime.getURL('popup/index.html') && message.id) {
+    return removeSyncItem(message.id, item => !item.quickTab && item.status === 'pending'
+      && !item.attempts && item.nextAttempt > Date.now()).then(async removed => {
+      await updateSyncBadge();
+      return Boolean(removed);
+    });
+  }
   if (message?.type === 'SAVE_SELECTION') {
     return enqueueSaveSelection(message.payload);
   }
@@ -218,7 +226,7 @@ browser.runtime.onMessage.addListener((message, sender) => {
       const queue = await getSyncQueue();
       // Do not touch in-flight "uploading" items — resetting them races the worker.
       for (const item of queue) {
-        if (item.status === 'failed' || (item.status === 'pending' && !item.quickTab)) {
+        if (item.status === 'failed') {
           await updateSyncItem(item.id, {
             status: 'pending',
             attempts: 0,
@@ -271,7 +279,8 @@ async function enqueueSaveSelection(payload, quickTab = null, currentSettings) {
   const imageCount = normalized.images.length;
   // Arm recovery before acknowledging the durable write, even if the worker dies.
   await scheduleSyncAlarm();
-  const until = quickTab ? Date.now() + UNDO_MS : 0;
+  const duplicate = quickTab != null && isRecentDuplicate(await getSyncQueue(), normalized, settings.github);
+  const until = Date.now() + UNDO_MS;
   const item = await enqueueSync({ ...normalized, uploadPlan }, {
     repo: owner + '/' + repo, branch, imageCount, quickTab, nextAttempt: until,
     message: imageCount
@@ -279,11 +288,9 @@ async function enqueueSaveSelection(payload, quickTab = null, currentSettings) {
       : tSync(settings.language, 'syncMsgQueued'),
   });
   const kick = () => processSyncQueue().catch((err) => console.error('Sync queue error:', err));
-  if (quickTab) {
-    setTimeout(kick, Math.max(0, until - Date.now()));
-    updateSyncBadge().catch(console.error);
-  } else kick();
-  return { ok: true, queued: true, id: item.id, until };
+  setTimeout(kick, Math.max(0, until - Date.now()));
+  updateSyncBadge().catch(console.error);
+  return { ok: true, queued: true, id: item.id, until, duplicate };
 }
 
 function normalizeSavePayload(payload) {

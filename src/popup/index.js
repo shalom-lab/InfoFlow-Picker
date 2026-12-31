@@ -1,7 +1,11 @@
+import { mountSettings } from '../options/settings.js';
+import { editImages, hasDraft, isRecentDuplicate, repositoryUrl } from '../utils/capture.js';
+import { icon, renderIcons } from './icons.js';
+import './index.css';
 import { getSyncImage } from '../utils/syncImages.js';
 import { buildImagePayloadFromItem, persistImagesForSave } from '../utils/imagePayload.js';
 import browser from 'webextension-polyfill';
-import { getSettings, saveSettings, DEFAULT_CATEGORIES } from '../utils/storage.js';
+import { getSettings, DEFAULT_CATEGORIES } from '../utils/storage.js';
 import {
   clearSaveDraft,
   getPendingCapture,
@@ -55,24 +59,18 @@ const syncQueueList = document.getElementById('sync-queue-list');
 const saveView = document.getElementById('save-view');
 const settingsView = document.getElementById('settings-view');
 
-// 设置表单元素
-const settingsLanguageEl = document.getElementById('settings-language');
-const settingsGithubTokenEl = document.getElementById('settings-github-token');
-const settingsGithubOwnerEl = document.getElementById('settings-github-owner');
-const settingsGithubRepoEl = document.getElementById('settings-github-repo');
-const settingsGithubBranchEl = document.getElementById('settings-github-branch');
-const settingsGithubBasePathEl = document.getElementById('settings-github-base-path');
-const settingsFormatEl = document.getElementById('settings-format');
-const settingsCategoriesEl = document.getElementById('settings-categories');
-const saveSettingsBtn = document.getElementById('save-settings-btn');
-const settingsStatusEl = document.getElementById('settings-status');
-const tokenHintEl = document.getElementById('token-hint');
-
+const $ = id => document.getElementById(id);
+const tr = key => t(currentLanguage, key);
+let target;
+let currentTab;
+let draftWrites = Promise.resolve();
+let storedImageIds = null;
+let activeSelection = '';
+let activeSettings;
 let currentLanguage = 'zh';
 let saving = false;
 let isSettingsView = false;
 let statusState = { key: 'statusIdle', tone: 'muted' };
-let settingsStatusState = { key: '', tone: 'info' };
 let currentImageFile = null; // 存储图片文件对象或URL
 let currentImageUrl = null; // 存储图片URL（用于预览）
 /** @type {{ images: Array<{url: string, base64?: string, type?: string, arrayBuffer?: number[]}>, clickedIndex: number, selected: Set<number> } | null} */
@@ -90,18 +88,38 @@ let syncQueuePreviewMap = new Map();
 /** Serialize select/paste append so concurrent pastes cannot drop earlier images. */
 let imageAppendChain = Promise.resolve();
 
-init();
+init().catch(error => {
+  console.error('Could not open picker', error);
+  setStatus('draftError', 'error');
+});
 
 async function init() {
-  const settings = await getSettings();
-  currentLanguage = settings.language;
-  applyTranslations();
-  populateCategories(settings.categories);
-  
+  renderIcons();
+  saveView.inert = true;
+  const [settings, tabs] = await Promise.all([getSettings(), browser.tabs.query({ active: true, currentWindow: true })]);
+  activeSettings = settings;
+  currentTab = tabs[0];
+  mountSettings(settings, language => {
+    currentLanguage = language;
+    applyTranslations();
+  }, updated => {
+    activeSettings = updated;
+    configure(updated);
+    toggleView();
+    notify('settingsSaved');
+  });
+  configure(settings);
   clearImageState();
-  
-  await Promise.all([loadSavedFormState(), loadSourceUrl()]);
-  loadSettingsForm(settings);
+  try {
+    await loadSavedFormState();
+  } catch (error) {
+    console.error('Could not restore draft', error);
+    notify('draftError');
+  }
+  updateFields();
+  saveView.inert = false;
+  browser.tabs.sendMessage(currentTab?.id, { type: 'PICKER_STATUS' })
+    .then(result => $('picker-btn').setAttribute('aria-pressed', Boolean(result?.enabled))).catch(() => {});
   browser.runtime.onMessage.addListener((message) => {
     if (message?.type !== 'QUEUE_CHANGED') return;
     refreshSyncStatus().catch((err) => console.error('Sync status refresh failed:', err));
@@ -125,7 +143,7 @@ async function init() {
   });
   optionsBtn.addEventListener('click', toggleView);
   saveBtn.addEventListener('click', handleSave);
-  saveSettingsBtn.addEventListener('click', handleSaveSettings);
+
   retrySyncBtn?.addEventListener('click', handleRetrySync);
   syncQueueToggle?.addEventListener('click', handleSyncQueueToggle);
   syncQueueList?.addEventListener('click', handleSyncQueueListClick);
@@ -134,7 +152,7 @@ async function init() {
   imagePasteBtn?.addEventListener('click', handlePasteImageClick);
   imageInput.addEventListener('change', handleImageSelect);
   imageRemoveBtn.addEventListener('click', handleImageRemove);
-  imagePreview?.addEventListener('click', () => {
+  imagePreview.parentElement.addEventListener('click', () => {
     if (currentImageUrl) openLightbox([currentImageUrl], 0);
   });
   imageGroupSelectAllBtn.addEventListener('click', handleImageGroupSelectAll);
@@ -157,144 +175,176 @@ async function init() {
   notesEl.addEventListener('input', schedulePersistDraft);
   sourceUrlEl.addEventListener('input', schedulePersistDraft);
   categoryEl.addEventListener('change', () => {
+    renderCategories();
     schedulePersistDraft();
   });
-  settingsLanguageEl.addEventListener('change', async () => {
-    currentLanguage = settingsLanguageEl.value;
-    await saveSettings({ language: currentLanguage });
-    applyTranslations();
-    populateCategories((await getSettings()).categories);
+  $('edit-source').onclick = () => toggleField(sourceUrlEl, $('edit-source'));
+  sourceUrlEl.onkeydown = event => {
+    if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey) toggleField(sourceUrlEl, $('edit-source'));
+  };
+  $('notes-btn').onclick = () => toggleField(notesEl, $('notes-btn'));
+  $('more').onclick = () => {
+    toggleField($('category-search'), $('more'));
+    if (!$('category-search').hidden) $('filter').focus();
+  };
+  $('filter').oninput = renderCategories;
+  $('filter').onkeydown = event => {
+    if (event.key === 'Enter' && !event.isComposing && !event.ctrlKey && !event.metaKey)
+      $('matches').querySelector('button')?.click();
+  };
+  $('use-selection').onclick = () => replaceDraft(activeSelection);
+  $('clear-draft').onclick = () => replaceDraft('');
+  document.addEventListener('keydown', event => {
+    if (event.isComposing || $('confirm').open || imageLightbox.classList.contains('open')) return;
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      if (!event.repeat) isSettingsView ? settingsView.requestSubmit() : handleSave();
+    }
   });
-  
-  setStatus('statusIdle', 'muted');
+  window.addEventListener('pagehide', () => {
+    if (persistDraftTimer && !saving) persistDraftNow().catch(console.error);
+  });
+}
+
+function toggleField(field, button) {
+  field.hidden = !field.hidden;
+  button.setAttribute('aria-expanded', !field.hidden);
+  if (!field.hidden) field.focus();
 }
 
 function toggleView() {
   isSettingsView = !isSettingsView;
-  if (isSettingsView) {
-    saveView.classList.remove('active');
-    settingsView.classList.add('active');
-    optionsBtn.textContent = '←';
-    optionsBtn.title = 'Back';
-  } else {
-    settingsView.classList.remove('active');
-    saveView.classList.add('active');
-    optionsBtn.textContent = '⚙';
-    optionsBtn.title = 'Settings';
-  }
+  saveView.hidden = isSettingsView;
+  settingsView.hidden = !isSettingsView;
+  $('picker-btn').hidden = isSettingsView;
+  optionsBtn.firstElementChild.hidden = isSettingsView;
+  optionsBtn.lastElementChild.hidden = !isSettingsView;
+  currentLanguage = isSettingsView ? $('language').value : activeSettings.language;
+  applyTranslations();
+  window.scrollTo(0, 0);
+}
+
+function configure(settings) {
+  target = settings.github;
+  const configured = Boolean(target.token && target.owner && target.repo);
+  saveBtn.querySelector('span').dataset.text = configured ? 'saveButton' : 'configure';
+  saveBtn.querySelector('span').textContent = tr(configured ? 'saveButton' : 'configure');
+  const link = repositoryUrl(target);
+  $('repo').hidden = !link;
+  if (link) {
+    $('repo').href = link;
+    tip($('repo'), tr('openRepo') + ' · ' + target.owner + '/' + target.repo);
+  } else $('repo').removeAttribute('href');
+  populateCategories(settings.categories.length ? settings.categories : DEFAULT_CATEGORIES);
+  updateFields();
+}
+
+function tip(node, label) {
+  node.title = label;
+  node.setAttribute('aria-label', label);
 }
 
 function applyTranslations() {
-  document.getElementById('picker-btn').title = t(currentLanguage, 'pickerToggle');
-  document.getElementById('title').textContent = t(currentLanguage, 'appTitle');
-  document.getElementById('content-label').textContent = t(
-    currentLanguage,
-    'contentLabel',
-  );
-  if (contentPasteBtn) {
-    contentPasteBtn.textContent = t(currentLanguage, 'pasteContentButton');
-    contentPasteBtn.title = t(currentLanguage, 'pasteContentButton');
-  }
-  document.getElementById('category-label').textContent = t(
-    currentLanguage,
-    'categoryLabel',
-  );
-  document.getElementById('source-url-label').textContent = t(
-    currentLanguage,
-    'sourceUrlLabel',
-  );
-  sourceUrlEl.placeholder = t(currentLanguage, 'urlPlaceholder');
-  document.getElementById('image-label').textContent = t(
-    currentLanguage,
-    'imageLabel',
-  );
-  imageSelectBtn.textContent = t(currentLanguage, 'selectImageButton');
-  if (imagePasteBtn) {
-    imagePasteBtn.textContent = t(currentLanguage, 'pasteImageButton');
-  }
-  document.getElementById('skip-image-compression-label').textContent = t(currentLanguage, 'skipImageCompression');
-  document.getElementById('image-compression-hint').textContent = t(currentLanguage, 'imageCompressionHint');
-  imageRemoveBtn.textContent = t(currentLanguage, 'removeImageButton');
-  imageGroupSelectAllBtn.textContent = t(currentLanguage, 'imageGroupSelectAll');
-  imageGroupSelectCurrentBtn.textContent = t(currentLanguage, 'imageGroupSelectCurrentOnly');
-  if (imageLightboxClose) {
-    imageLightboxClose.setAttribute('aria-label', t(currentLanguage, 'imageLightboxClose'));
-    imageLightboxClose.title = t(currentLanguage, 'imageLightboxClose');
-  }
-  if (imageGroupState) {
-    updateImageGroupHint();
-  }
-  document.getElementById('notes-label').textContent = t(
-    currentLanguage,
-    'notesLabel',
-  );
-  saveBtn.textContent = t(currentLanguage, 'saveButton');
-  if (retrySyncBtn) {
-    retrySyncBtn.textContent = t(currentLanguage, 'retrySyncButton');
-  }
-  updateSyncQueueToggleLabel();
-  
-  // 设置视图翻译
-  document.getElementById('settings-language-label').textContent = t(
-    currentLanguage,
-    'languageLabel',
-  );
-  document.getElementById('settings-github-token-label').textContent = t(
-    currentLanguage,
-    'githubTokenLabel',
-  );
-  document.getElementById('settings-github-owner-label').textContent = t(
-    currentLanguage,
-    'githubOwnerLabel',
-  );
-  document.getElementById('settings-github-repo-label').textContent = t(
-    currentLanguage,
-    'githubRepoLabel',
-  );
-  document.getElementById('settings-github-branch-label').textContent = t(
-    currentLanguage,
-    'githubBranchLabel',
-  );
-  document.getElementById('settings-github-base-path-label').textContent = t(
-    currentLanguage,
-    'githubBasePathLabel',
-  );
-  document.getElementById('settings-format-label').textContent = t(
-    currentLanguage,
-    'formatLabel',
-  );
-  // 更新格式选项的文本
-  const formatSelect = document.getElementById('settings-format');
-  if (formatSelect && formatSelect.options.length >= 3) {
-    formatSelect.options[0].text = t(currentLanguage, 'formatJsonMd');
-    formatSelect.options[1].text = t(currentLanguage, 'formatJson');
-    formatSelect.options[2].text = t(currentLanguage, 'formatMd');
-  }
-  document.getElementById('settings-categories-label').textContent = t(
-    currentLanguage,
-    'categoriesLabel',
-  );
-  saveSettingsBtn.textContent = t(currentLanguage, 'settingsSaveButton');
-  if (tokenHintEl) {
-    tokenHintEl.textContent = t(currentLanguage, 'tokenSafetyHint');
-  }
-  // refresh current status messages with new language
-  if (statusState.key) {
-    applyStatus(statusEl, statusState.key, statusState.tone, statusState.vars);
-  }
-  if (settingsStatusState.key) {
-    applyStatus(settingsStatusEl, settingsStatusState.key, settingsStatusState.tone);
+  document.documentElement.lang = currentLanguage;
+  $('title').textContent = isSettingsView ? tr('optionsTitle') : 'InfoFlow';
+  tip(optionsBtn, tr(isSettingsView ? 'back' : 'settings'));
+  for (const node of document.querySelectorAll('[data-text]')) node.textContent = tr(node.dataset.text);
+  for (const node of document.querySelectorAll('[data-tip]')) tip(node, tr(node.dataset.tip));
+  contentEl.placeholder = tr('contentHint');
+  notesEl.placeholder = tr('notesLabel');
+  $('filter').placeholder = tr('findCategory');
+  tip(imageLightboxClose, tr('imageLightboxClose'));
+  tip(imageLightboxPrev, tr('previous'));
+  tip(imageLightboxNext, tr('next'));
+  applyStatus(statusEl, statusState.key, statusState.tone, statusState.vars);
+  if (target && !isSettingsView) {
+    updateFields();
+    if (imageGroupState) renderImageGroup();
+    refreshSyncStatus();
   }
 }
 
-function populateCategories(categories) {
-  categoryEl.innerHTML = '';
-  categories.forEach((category) => {
-    const option = document.createElement('option');
-    option.value = category;
-    option.textContent = category;
-    categoryEl.appendChild(option);
+function ask(key, action) {
+  const modal = $('confirm');
+  if (modal.open) return Promise.resolve(false);
+  modal.querySelector('p').textContent = tr(key);
+  modal.querySelector('.primary').textContent = tr(action);
+  modal.returnValue = '';
+  modal.showModal();
+  return new Promise(resolve => {
+    modal.onclose = () => resolve(modal.returnValue === 'yes');
   });
+}
+
+function notify(key, duration = 2500, action) {
+  const toast = document.createElement('div');
+  toast.className = 'notice';
+  toast.textContent = tr(key);
+  if (action) {
+    const button = document.createElement('button');
+    button.textContent = tr('quickUndo');
+    button.onclick = () => { toast.remove(); action().catch(() => notify('quickExpired')); };
+    toast.append(button);
+  }
+  $('notices').append(toast);
+  setTimeout(() => toast.remove(), duration);
+}
+
+function updateFields() {
+  const url = sourceUrlEl.value.trim();
+  $('clear-draft').hidden = !contentEl.value && !notesEl.value && !imageGroupState;
+  $('edit-source').querySelector('span').textContent = url.replace(/^https?:[/][/]/i, '') || tr('sourceUrlLabel');
+  tip($('edit-source'), url || tr('sourceUrlLabel'));
+  $('count').textContent = tFmt('count', {n: Array.from(contentEl.value).length});
+  $('image-options').hidden = !imageGroupState;
+  skipCompressionEl.parentElement.hidden = !imageGroupState?.images.some(img => img.localImage);
+  $('duplicate').hidden = !isRecentDuplicate(lastSyncSummary?.items || [],
+    {content: contentEl.value, url}, target);
+  $('use-selection').hidden = !activeSelection;
+}
+
+function populateCategories(categories) {
+  const previous = categoryEl.value;
+  categoryEl.replaceChildren(...[...new Set(categories)].map(name => new Option(name, name)));
+  if (categories.includes(previous)) categoryEl.value = previous;
+  renderCategories();
+}
+
+function renderCategories() {
+  const list = Array.from(categoryEl.options, option => option.value);
+  const long = list.some(name => name.length > 14);
+  const colors = ['#7863e4','#10a582','#e39933','#4685be','#ad628e'];
+  categoryEl.hidden = !long;
+  $('chips').hidden = long;
+  $('more').hidden = list.length <= 3;
+  if ($('more').hidden) {
+    $('category-search').hidden = true;
+    $('more').setAttribute('aria-expanded', 'false');
+  }
+  const make = name => {
+    const btn = document.createElement('button');
+    const label = document.createElement('span');
+    label.textContent = name;
+    btn.append(label);
+    btn.title = name;
+    btn.style.setProperty('--dot', colors[list.indexOf(name) % colors.length]);
+    btn.setAttribute('aria-pressed', name === categoryEl.value);
+    btn.onclick = () => {
+      categoryEl.value = name;
+      $('category-search').hidden = true;
+      $('more').setAttribute('aria-expanded', 'false');
+      $('filter').value = '';
+      categoryEl.dispatchEvent(new Event('change'));
+    };
+    return btn;
+  };
+  const quick = list.slice(0, 3);
+  if (!quick.includes(categoryEl.value) && categoryEl.value) quick[2] = categoryEl.value;
+  $('chips').replaceChildren(...quick.map(make));
+  const query = $('filter').value.trim().toLowerCase();
+  const matches = list.filter(name => name.toLowerCase().includes(query));
+  $('matches').replaceChildren(...matches.map(make));
+  if (!matches.length) $('matches').textContent = tr('noCategory');
 }
 
 function tFmt(key, vars) {
@@ -325,77 +375,44 @@ async function loadSavedFormState() {
     getSaveDraft(),
   ]);
 
-  // Explicit context-menu capture always wins for that open.
+  // A selection may seed a new draft. Never silently mix it with an older source.
+  let draft = existingDraft;
+  activeSelection = pending ? '' : await readSelectionFromActiveTab(currentTab);
   if (pending) {
-    const draft = mergePendingIntoDraft(
-      {
-        content: pending.content,
-        url: pending.url,
-        imageUrl: pending.imageUrl,
-        imageData: pending.imageData,
-        imageGroup: pending.imageGroup,
-      },
-      existingDraft,
-    );
-    if (Array.isArray(draft.__mergedImagesForSync)) {
-      await syncPickedImagesToIdb(draft.__mergedImagesForSync);
-      delete draft.__mergedImagesForSync;
+    const conflict = hasDraft(draft) && (pending.url !== draft.url ||
+      (pending.content && pending.content !== draft.content));
+    if (conflict) applyDraftToForm(draft);
+    if (!conflict || await ask('confirmReplace', 'replace')) {
+      draft = mergePendingIntoDraft(pending, conflict ? null : draft);
+      if (draft.__mergedImagesForSync) {
+        await syncPickedImagesToIdb(draft.__mergedImagesForSync);
+        delete draft.__mergedImagesForSync;
+      }
+      await setSaveDraft(draft);
     }
     await clearPendingCapture();
-    await setSaveDraft(draft);
+  }
+  if (hasDraft(draft)) {
     applyDraftToForm(draft);
+    if (activeSelection === contentEl.value.trim() && draft.url === currentTab?.url) activeSelection = '';
     await applyDraftImages(draft);
-    // Image-only capture: still fill empty content from selection/clipboard.
-    if (!String(draft.content || '').trim()) {
-      await preferFreshContentText({ overrideDraft: true });
+    if (draft.imageItems?.length && !draft.imageItems.some(item => item.base64)) {
+      storedImageIds = draft.imageItems.map(item => item.id);
+    }
+  } else {
+    if (draft?.category && [...categoryEl.options].some(o => o.value === draft.category))
+      categoryEl.value = draft.category;
+    sourceUrlEl.value = currentTab?.url || '';
+    contentEl.value = activeSelection;
+    if (activeSelection) {
+      activeSelection = '';
       await persistDraftNow();
     }
-    return;
   }
-
-  // Restore notes / category / images / previous fields first…
-  if (existingDraft) {
-    applyDraftToForm(existingDraft);
-    await applyDraftImages(existingDraft);
-  }
-
-  // …then prefer the latest page selection or clipboard over stale draft text.
-  // (Draft persistence was winning and showed “previous copy” content.)
-  const refreshed = await preferFreshContentText({ overrideDraft: true });
-  if (refreshed || existingDraft) {
-    await persistDraftNow();
-  }
+  renderCategories();
 }
 
-/**
- * Prefer live selection, then system clipboard, over persisted draft content.
- * @returns {'selection' | 'clipboard' | null}
- */
-async function preferFreshContentText({ overrideDraft = false } = {}) {
-  const selection = await readSelectionFromActiveTab();
-  if (selection) {
-    if (overrideDraft || !contentEl.value.trim()) {
-      contentEl.value = selection;
-    }
-    return 'selection';
-  }
-
-  const clip = await readClipboardText();
-  if (clip) {
-    if (overrideDraft || !contentEl.value.trim()) {
-      contentEl.value = clip;
-    }
-    return 'clipboard';
-  }
-
-  return null;
-}
-
-async function readSelectionFromActiveTab() {
-  const [tab] = await browser.tabs.query({
-    active: true,
-    currentWindow: true,
-  });
+async function readSelectionFromActiveTab(tab) {
   if (!tab?.id || !tab.url) return '';
 
   if (
@@ -418,16 +435,6 @@ async function readSelectionFromActiveTab() {
   }
 }
 
-async function readClipboardText() {
-  try {
-    if (!navigator.clipboard?.readText) return '';
-    return (await navigator.clipboard.readText())?.trim() || '';
-  } catch {
-    // Permission denied or clipboard unavailable.
-    return '';
-  }
-}
-
 async function handlePasteContentClick() {
   try {
     if (!navigator.clipboard?.readText) {
@@ -439,7 +446,8 @@ async function handlePasteContentClick() {
       setStatus('clipboardNoText', 'error');
       return;
     }
-    contentEl.value = clip;
+    contentEl.setRangeText(clip, contentEl.selectionStart, contentEl.selectionEnd, 'end');
+    contentEl.focus();
     contentEl.dispatchEvent(new Event('input', { bubbles: true }));
     await persistDraftNow();
     setStatus('clipboardTextPasteSuccess', 'success');
@@ -453,7 +461,9 @@ function applyDraftToForm(draft) {
   contentEl.value = draft.content ?? '';
   notesEl.value = draft.notes ?? '';
   sourceUrlEl.value = draft.url ?? '';
-  if (draft.category) {
+  notesEl.hidden = !notesEl.value;
+  $('notes-btn').setAttribute('aria-expanded', !notesEl.hidden);
+  if (draft.category && [...categoryEl.options].some(o => o.value === draft.category)) {
     categoryEl.value = draft.category;
   }
 
@@ -468,12 +478,10 @@ async function applyDraftImages(draft) {
   const images = await hydrateDraftImageSlots(slots);
   if (!images.length) return;
 
-  const selectedIndices = Array.isArray(draft.imageGroupSelected) && draft.imageGroupSelected.length
-    ? draft.imageGroupSelected.filter((index) => index >= 0 && index < images.length)
-    : images.map((_, index) => index);
-  const clickedIndex = Number.isInteger(draft.clickedImageIndex)
-    ? Math.min(Math.max(draft.clickedImageIndex, 0), images.length - 1)
-    : (draft.imageGroup?.clickedIndex ?? 0);
+  const selectedIndices = images.flatMap((item, i) =>
+    !draft.imageGroupSelected?.length || draft.imageGroupSelected.includes(item.index) ? [i] : []);
+  const primary = draft.clickedImageIndex ?? draft.imageGroup?.clickedIndex ?? 0;
+  const clickedIndex = images.findIndex(item => item.index === primary);
 
   if (images.length === 1) {
     const only = images[0];
@@ -494,7 +502,7 @@ async function applyDraftImages(draft) {
 
   imageGroupState = {
     images: images.map((item, index) => ({ ...item, index })),
-    clickedIndex: Math.min(Math.max(clickedIndex, 0), images.length - 1),
+    clickedIndex: selectedIndices.includes(clickedIndex) ? clickedIndex : selectedIndices[0] ?? 0,
     selected: new Set(selectedIndices.length ? selectedIndices : images.map((_, index) => index)),
   };
   renderImageGroup();
@@ -542,6 +550,7 @@ function getCurrentPickedImages() {
 }
 
 function schedulePersistDraft() {
+  updateFields();
   if (persistDraftTimer) {
     clearTimeout(persistDraftTimer);
   }
@@ -551,6 +560,7 @@ function schedulePersistDraft() {
       await persistDraftNow();
     } catch (error) {
       console.error('Failed to persist draft:', error);
+      notify('draftError');
     }
   }, 300);
 }
@@ -562,19 +572,18 @@ async function persistDraftNow() {
   }
   const draft = collectDraftFromForm();
   const images = getCurrentPickedImages();
-  if (
-    draft.content ||
-    draft.notes ||
-    draft.url ||
-    images.length
-  ) {
-    // Binary images live in IndexedDB; chrome.storage only keeps lightweight refs.
-    await syncPickedImagesToIdb(images);
+  draftWrites = draftWrites.catch(() => {}).then(async () => {
+    // Image bytes never change for an existing id. Edits to text and selection only need metadata.
+    if (storedImageIds?.length !== images.length || images.some((img, i) => img.id !== storedImageIds[i])) {
+      storedImageIds = await syncPickedImagesToIdb(images);
+    }
     await setSaveDraft(draft);
-  }
+  });
+  return draftWrites;
 }
 
 function showSingleImagePreview(src) {
+  updateFields();
   imageGroupPanel.style.display = 'none';
   // Keep imageGroupState when present — clearing it caused paste #3 to drop paste #1.
   let previewErrorHandled = false;
@@ -590,57 +599,88 @@ function showSingleImagePreview(src) {
   if (imageRemoveBtn) imageRemoveBtn.style.display = 'flex';
 }
 
+let draggedIndex = null;
+
+function imageButton(name, label, action) {
+  const button = document.createElement('button');
+  button.append(icon(name));
+  tip(button, tr(label));
+  button.onclick = action;
+  return button;
+}
+
 function renderImageGroup() {
   if (!imageGroupState) return;
+  updateFields();
   imagePreviewContainer.style.display = 'none';
   imageGroupPanel.style.display = 'block';
-  if (imageRemoveBtn) imageRemoveBtn.style.display = 'flex';
-  imageGroupGrid.innerHTML = '';
-
-  imageGroupState.images.forEach((item, index) => {
-    const cell = document.createElement('button');
-    cell.type = 'button';
-    cell.className = 'image-group-item';
-    cell.dataset.index = String(index);
-    if (imageGroupState.selected.has(index)) {
-      cell.classList.add('selected');
-    }
-    if (index === imageGroupState.clickedIndex) {
-      cell.classList.add('primary');
-    }
-
+  imageRemoveBtn.style.display = 'flex';
+  imageGroupGrid.replaceChildren();
+  const group = imageGroupState;
+  group.images.forEach((item, index) => {
+    const cell = document.createElement('div');
+    cell.className = 'image-cell';
+    const toggle = document.createElement('button');
+    toggle.className = 'image-group-item';
+    toggle.classList.toggle('selected', group.selected.has(index));
+    toggle.setAttribute('aria-pressed', group.selected.has(index));
+    tip(toggle, tFmt('imageToggle', { n: index + 1 }));
     const img = document.createElement('img');
     img.alt = '';
-    if (item.base64) {
-      img.src = `data:${item.type || 'image/png'};base64,${item.base64}`;
-    } else {
-      img.src = item.url;
-    }
-
-    const check = document.createElement('span');
-    check.className = 'image-group-check';
-    check.textContent = '✓';
-
-    const tag = document.createElement('span');
-    tag.className = 'image-group-primary-tag';
-    tag.textContent = t(currentLanguage, 'imageGroupPrimaryBadge');
-
-    cell.append(img, check, tag);
-    cell.addEventListener('click', (event) => {
-      if (event.detail === 2) {
-        openLightbox(getPreviewSourcesFromGroup(), index);
-        return;
-      }
-      toggleImageGroupSelection(index);
-    });
-    cell.addEventListener('contextmenu', (event) => {
+    img.draggable = false;
+    img.src = item.base64 ? 'data:' + (item.type || 'image/png') + ';base64,' + item.base64 : item.url;
+    toggle.append(img);
+    toggle.onclick = () => toggleImageGroupSelection(index);
+    const zoom = () => openLightbox(getPreviewSourcesFromGroup(), index);
+    toggle.oncontextmenu = event => { event.preventDefault(); zoom(); };
+    toggle.draggable = true;
+    toggle.ondragstart = event => {
+      draggedIndex = index;
+      event.dataTransfer.setData('application/x-infoflow-index', String(index));
+      event.dataTransfer.effectAllowed = 'move';
+    };
+    toggle.ondragend = () => { draggedIndex = null; };
+    cell.ondragover = event => {
+      if (draggedIndex == null) return;
       event.preventDefault();
-      openLightbox(getPreviewSourcesFromGroup(), index);
+      cell.classList.add('drop');
+    };
+    cell.ondragleave = () => cell.classList.remove('drop');
+    cell.ondrop = event => {
+      event.preventDefault();
+      if (draggedIndex == null) return;
+      imageGroupState = editImages(group, draggedIndex, index);
+      draggedIndex = null;
+      refreshImages();
+    };
+    const actions = document.createElement('div');
+    actions.className = 'row';
+    const primary = index === group.clickedIndex;
+    const star = imageButton('star', primary ? 'primarySelected' : 'primary', () => {
+      group.selected.add(index);
+      group.clickedIndex = index;
+      refreshImages();
     });
-    imageGroupGrid.appendChild(cell);
+    star.setAttribute('aria-pressed', primary);
+    actions.append(star, imageButton('zoom', 'imagePreviewLabel', zoom),
+      imageButton('close', 'removeOne', async () => {
+        if (!await ask('confirmRemove','removeOne')) return;
+        imageGroupState = editImages(group, index);
+        refreshImages();
+      }));
+    cell.append(toggle, actions);
+    imageGroupGrid.append(cell);
   });
-
   updateImageGroupHint();
+}
+
+function refreshImages() {
+  const group = imageGroupState;
+  if (!group.selected.has(group.clickedIndex)) group.clickedIndex = Math.min(...group.selected);
+  syncCurrentImageFromGroup();
+  if (group.images.length === 1) showSingleImagePreview(currentImageUrl);
+  else renderImageGroup();
+  schedulePersistDraft();
 }
 
 function getPreviewSourcesFromGroup() {
@@ -671,9 +711,7 @@ function toggleImageGroupSelection(index) {
   } else {
     imageGroupState.selected.add(index);
   }
-  renderImageGroup();
-  syncCurrentImageFromGroup();
-  schedulePersistDraft();
+  refreshImages();
 }
 
 function handleImageGroupSelectAll() {
@@ -681,17 +719,13 @@ function handleImageGroupSelectAll() {
   imageGroupState.selected = new Set(
     imageGroupState.images.map((_, index) => index),
   );
-  renderImageGroup();
-  syncCurrentImageFromGroup();
-  schedulePersistDraft();
+  refreshImages();
 }
 
 function handleImageGroupSelectCurrentOnly() {
   if (!imageGroupState) return;
   imageGroupState.selected = new Set([imageGroupState.clickedIndex]);
-  renderImageGroup();
-  syncCurrentImageFromGroup();
-  schedulePersistDraft();
+  refreshImages();
 }
 
 function syncCurrentImageFromGroup() {
@@ -770,9 +804,11 @@ function handleImageSelect(event) {
   });
 }
 
-function handleImageRemove() {
+async function handleImageRemove() {
+  if (!await ask('confirmClear', 'removeImageButton')) return;
   clearImageState();
-  persistDraftNow();
+  updateFields();
+  await persistDraftNow().catch(() => notify('draftError'));
 }
 
 /** Keep originals in the draft so this session's switch can be changed anytime. */
@@ -842,7 +878,7 @@ function applyLocalImageItems(items, { append = true } = {}) {
           const single = snapshotCurrentAsGroupItem();
           return single ? [single] : [];
         })();
-    clickedIndex = existing.length;
+    clickedIndex = imageGroupState?.clickedIndex ?? 0;
     nextImages = [
       ...existing,
       ...stamped.map((item, offset) => ({ ...item, index: existing.length + offset })),
@@ -866,7 +902,9 @@ function applyLocalImageItems(items, { append = true } = {}) {
         || (item.base64 ? `data:${item.type || 'image/png'};base64,${item.base64}` : ''),
     })),
     clickedIndex,
-    selected: new Set(nextImages.map((_, index) => index)),
+    selected: new Set(nextImages.flatMap((_, index) =>
+      !append || !imageGroupState || index >= imageGroupState.images.length || imageGroupState.selected.has(index)
+        ? [index] : [])),
   };
 
   if (nextImages.length === 1) {
@@ -961,6 +999,7 @@ async function handlePasteImageClick() {
 }
 
 async function handleDocumentPaste(event) {
+  if (saving || isSettingsView || $('confirm').open || imageLightbox.classList.contains('open')) return;
   const blobs = extractImageBlobsFromClipboardEvent(event);
   if (!blobs.length) return;
   event.preventDefault();
@@ -1067,97 +1106,111 @@ async function getQueueItemImageSources(payload) {
   return (await Promise.all(images.map(imagePayloadToPreviewSrc))).filter(Boolean);
 }
 
-async function loadSourceUrl() {
-  if (sourceUrlEl.value.trim()) {
-    return;
-  }
-  const [tab] = await browser.tabs.query({
-    active: true,
-    currentWindow: true,
-  });
-  if (tab?.url) {
-    sourceUrlEl.value = tab.url;
-  }
+function loadSourceUrl() {
+  sourceUrlEl.value = currentTab?.url || '';
+  sourceUrlEl.hidden = true;
+  $('edit-source').setAttribute('aria-expanded', 'false');
+}
+
+function resetForm() {
+  contentEl.value = notesEl.value = '';
+  notesEl.hidden = true;
+  $('notes-btn').setAttribute('aria-expanded', 'false');
+  loadSourceUrl();
+  clearImageState();
+  $('capture-body').scrollTop = 0;
+  updateFields();
+}
+
+async function replaceDraft(selection) {
+  await imageAppendChain;
+  if (hasDraft(collectDraftFromForm()) && !await ask(
+    selection ? 'confirmReplace' : 'confirmDraft', selection ? 'replace' : 'clearDraft'
+  )) return;
+  resetForm();
+  contentEl.value = selection;
+  activeSelection = '';
+  updateFields();
+  await persistDraftNow().catch(() => notify('draftError'));
+  contentEl.focus();
 }
 
 async function handleSave() {
-  if (saving) return;
-  
-  const content = contentEl.value.trim();
-  const category = categoryEl.value;
-  const url = sourceUrlEl.value.trim();
-  const notes = notesEl.value.trim();
-  
-  const { images: imagesPayload, primaryIndex } = getImagesPayloadForSave();
-  const hasImages = imagesPayload.length > 0;
-
-  if (!content && !hasImages) {
-    setStatus('emptyContent', 'error');
+  if (saving || saveView.inert) return;
+  if (!target.token || !target.repo || !target.owner) {
+    toggleView();
+    $('github-token').focus();
     return;
   }
-  if (imageGroupState && imageGroupState.selected.size === 0) {
-    setStatus('noImageSelected', 'error');
-    return;
-  }
-  
   saving = true;
   saveBtn.disabled = true;
-  setStatus('statusSaving', 'progress');
-  
+  $('fields').inert = true;
   try {
-    let imageData = null;
-    if (hasImages) {
-      imageData = imagesPayload[primaryIndex] ?? imagesPayload[0];
-    } else if (currentImageFile instanceof File || (currentImageFile?.constructor?.name === 'File')) {
-      const arrayBuffer = await currentImageFile.arrayBuffer();
-      if (arrayBuffer.byteLength === 0) {
-        throw new Error('File ArrayBuffer is empty');
-      }
-      imageData = {
-        arrayBuffer: Array.from(new Uint8Array(arrayBuffer)),
-        type: 'image/png',
-      };
+    await imageAppendChain;
+    const draft = collectDraftFromForm();
+    const { images, primaryIndex } = getImagesPayloadForSave();
+    if (!draft.content.trim() && !images.length) {
+      setStatus('emptyContent', 'error');
+      return;
     }
-    
-    // Commit image bytes locally before sending only references to the background.
-    const storedImages = await persistImagesForSave(
-      hasImages ? imagesPayload : imageData ? [imageData] : [],
-      undefined,
-      { skipCompression: skipCompressionEl.checked },
-    );
-
-    // Persist to local sync queue first; GitHub upload continues after popup may close.
-    await browser.runtime.sendMessage({
+    setStatus('statusSaving', 'progress');
+    clearTimeout(persistDraftTimer);
+    persistDraftTimer = null;
+    await draftWrites.catch(() => {});
+    const snapshot = imageGroupState;
+    const skipCompression = skipCompressionEl.checked;
+    const storedImages = await persistImagesForSave(images, undefined, { skipCompression });
+    const { content, category, url, notes } = draft;
+    const job = await browser.runtime.sendMessage({
       type: 'SAVE_SELECTION',
-      payload: {
-        content,
-        category,
-        url,
-        notes,
-        images: storedImages,
-        primaryIndex,
-      },
+      payload: { content, category, url, notes, images: storedImages, primaryIndex },
     });
-    
+    if (!job?.queued) throw new Error('Queue not acknowledged');
     setStatus('statusQueued', 'success');
-    await clearSaveDraft();
-
-    contentEl.value = '';
-    notesEl.value = '';
-    sourceUrlEl.value = '';
-    clearImageState();
-
-    await refreshSyncStatus();
+    await clearSaveDraft().catch(() => notify('draftError'));
+    storedImageIds = [];
+    activeSelection = '';
+    resetForm();
+    notify('statusQueued', Math.max(0, job.until - Date.now()),
+      () => undoSave(job.id, draft, snapshot, skipCompression));
+    refreshSyncStatus();
   } catch (error) {
     console.error('Save error:', error);
-    if (error?.message?.includes('GitHub') || error?.message?.includes('Missing GitHub')) {
-      setStatus('missingGithub', 'error');
-    } else {
-      setStatus('statusErrorDetails', 'error', { message: error?.message || String(error) });
-    }
+    setStatus(error?.message?.includes('GitHub') ? 'missingGithub' : 'saveFailed', 'error');
+    schedulePersistDraft();
   } finally {
     saving = false;
     saveBtn.disabled = false;
+    $('fields').inert = false;
+  }
+}
+
+async function undoSave(id, draft, group, skipCompression) {
+  if (saving) return notify('quickExpired');
+  await imageAppendChain;
+  const busy = hasDraft(collectDraftFromForm());
+  if (busy && !await ask('undoBusy', 'quickUndo')) return;
+  $('fields').inert = true;
+  saving = true;
+  try {
+    const removed = await browser.runtime.sendMessage({type: 'UNDO_POPUP', id});
+    if (!removed) return notify('quickExpired');
+    if (!busy) {
+      applyDraftToForm(draft);
+      renderCategories();
+      skipCompressionEl.checked = skipCompression;
+      if (group) {
+        imageGroupState = group;
+        refreshImages();
+      }
+      updateFields();
+      await persistDraftNow().catch(() => notify('draftError'));
+    }
+    notify('quickUndone');
+    refreshSyncStatus();
+  } finally {
+    saving = false;
+    $('fields').inert = false;
   }
 }
 
@@ -1166,60 +1219,34 @@ function setStatus(key, tone = 'info', vars = null) {
   applyStatus(statusEl, key, tone, vars);
 }
 
+let statusRequest = 0;
 async function refreshSyncStatus() {
+  const request = ++statusRequest;
   try {
     const summary = await browser.runtime.sendMessage({ type: 'GET_SYNC_STATUS' });
+    if (!summary || request !== statusRequest) return;
     lastSyncSummary = summary;
-    await renderSyncQueue(summary);
-
-    if (!summary || summary.total === 0) {
-      if (retrySyncBtn) retrySyncBtn.style.display = 'none';
-      if (statusState.key === 'statusQueued') return;
-      if (
-        statusState.key === 'statusSyncPending' ||
-        statusState.key === 'statusSyncFailed' ||
-        statusState.key === 'statusSuccess'
-      ) {
-        setStatus('statusIdle', 'muted');
-      }
-      return;
-    }
-
-    if (retrySyncBtn) {
-      retrySyncBtn.style.display = summary.failed > 0 || summary.pending > 0 ? 'block' : 'none';
-    }
-
-    // Keep the brief "queued" toast only until the first real progress/failure arrives.
-    if (statusState.key === 'statusQueued' && summary.pending > 0 && summary.failed === 0) {
-      const uploading = summary.items?.some((item) => item.status === 'uploading');
-      if (!uploading) return;
-    }
-
-    if (summary.failed > 0 && summary.pending > 0) {
-      setStatus('statusSyncMixed', 'error', {
-        pending: summary.pending,
-        failed: summary.failed,
-      });
-    } else if (summary.failed > 0) {
+    updateFields();
+    retrySyncBtn.hidden = !summary.failed;
+    if (summary.failed && summary.pending) {
+      setStatus('statusSyncMixed', 'error', { pending: summary.pending, failed: summary.failed });
+    } else if (summary.failed) {
       setStatus('statusSyncFailed', 'error', { n: summary.failed });
-    } else if (summary.pending > 0) {
+    } else if (summary.pending) {
       setStatus('statusSyncPending', 'progress', { n: summary.pending });
-    } else if (summary.done > 0) {
+    } else if (summary.done) {
       setStatus('statusSuccess', 'success');
-      // Reveal the GitHub link list once everything finishes.
-      if (!syncQueueExpanded) {
-        syncQueueExpanded = true;
-        if (syncQueueList) syncQueueList.classList.add('expanded');
-        updateSyncQueueToggleLabel();
-      }
+    } else {
+      setStatus('statusIdle', 'muted');
     }
+    await renderSyncQueue(summary);
   } catch (error) {
-    console.error('Failed to load sync status:', error);
+    console.error('Error refreshing sync queue', error);
   }
 }
 
 function updateSyncQueueToggleLabel() {
-  if (!syncQueueToggle) return;
+  syncQueueToggle.setAttribute('aria-expanded', syncQueueExpanded);
   const count = lastSyncSummary?.total ?? 0;
   syncQueueToggle.textContent = syncQueueExpanded
     ? t(currentLanguage, 'syncQueueToggleHide')
@@ -1234,22 +1261,12 @@ async function renderSyncQueue(summary) {
 
   revokeSyncQueueObjectUrls();
 
-  if (!summary || summary.total === 0) {
-    syncQueuePanel.classList.remove('visible');
-    syncQueueList.classList.remove('expanded');
-    syncQueueList.innerHTML = '';
-    syncQueueExpanded = false;
-    return;
-  }
-
-  // Auto-expand while work needs attention; allow the user to collapse done-only lists.
-  if (summary.pending > 0 || summary.failed > 0) {
-    syncQueueExpanded = true;
-  }
-
-  syncQueuePanel.classList.add('visible');
-  syncQueueList.classList.toggle('expanded', syncQueueExpanded);
+  syncQueueList.replaceChildren();
+  syncQueueToggle.hidden = !summary?.total;
+  if (!summary?.total) syncQueueExpanded = false;
+  syncQueuePanel.hidden = !syncQueueExpanded;
   updateSyncQueueToggleLabel();
+  if (!syncQueueExpanded) return;
 
   const statusLabel = {
     pending: t(currentLanguage, 'syncQueueStatusPending'),
@@ -1258,7 +1275,6 @@ async function renderSyncQueue(summary) {
     done: t(currentLanguage, 'syncQueueStatusDone'),
   };
 
-  syncQueueList.innerHTML = '';
   for (const item of summary.items) {
     const row = document.createElement('div');
     row.className = 'sync-queue-item';
@@ -1316,22 +1332,10 @@ async function renderSyncQueue(summary) {
       || (Array.isArray(item.payload?.images) ? item.payload.images.length : 0)
       || imageSources.length;
     const repo = item.repo || '';
-    if (isDone) {
-      preview.textContent = imageCount > 0
-        ? tFmt('syncQueueDoneSummary', { repo, n: imageCount })
-        : tFmt('syncQueueDoneSummaryNoImages', { repo });
-    } else if (repo) {
-      preview.textContent = imageCount > 0
-        ? tFmt('syncQueueActiveSummary', { repo, n: imageCount })
-        : repo;
-    } else {
-      const raw = (item.payload?.content || '').trim().replace(/\s+/g, ' ');
-      preview.textContent = raw
-        ? (raw.length > 48 ? `${raw.slice(0, 48)}…` : raw)
-        : (imageCount
-          ? tFmt('syncQueueImagesCount', { n: imageCount })
-          : t(currentLanguage, 'syncQueueEmptyPreview'));
-    }
+    const body = item.payload?.content?.trim();
+    const category = item.payload?.category || repo;
+    preview.textContent = [category, body || (imageCount ? tFmt('syncQueueImagesCount', {n:imageCount}) : '')]
+      .filter(Boolean).join(' · ');
     preview.title = preview.textContent;
 
     meta.append(badge, preview);
@@ -1347,6 +1351,23 @@ async function renderSyncQueue(summary) {
     const actions = document.createElement('div');
     actions.className = 'sync-queue-actions';
 
+    if (body) {
+      actions.append(imageButton('copy', 'copy', async () => {
+        try {
+          await navigator.clipboard.writeText(body);
+          notify('copied');
+        } catch { notify('copyFailed'); }
+      }));
+    }
+    if (/^https?:[/][/]/i.test(item.payload?.url)) {
+      const source = document.createElement('a');
+      source.href = item.payload.url;
+      source.target = '_blank';
+      source.rel = 'noreferrer';
+      tip(source, tr('source'));
+      source.append(icon('link'));
+      actions.append(source);
+    }
     if (isFailed) {
       const retryBtn = document.createElement('button');
       retryBtn.type = 'button';
@@ -1378,7 +1399,7 @@ async function renderSyncQueue(summary) {
     const progressText = item.message
       || (isFailed ? item.lastError : '')
       || '';
-    if (progressText) {
+    if (progressText && !isDone) {
       const msg = document.createElement('div');
       msg.className = 'sync-queue-message';
       msg.dataset.tone = isFailed ? 'error' : isDone ? 'success' : 'info';
@@ -1401,12 +1422,10 @@ async function renderSyncQueue(summary) {
   }
 }
 
-function handleSyncQueueToggle() {
+async function handleSyncQueueToggle() {
   syncQueueExpanded = !syncQueueExpanded;
-  if (syncQueueList) {
-    syncQueueList.classList.toggle('expanded', syncQueueExpanded);
-  }
-  updateSyncQueueToggleLabel();
+  await renderSyncQueue(lastSyncSummary);
+  if (syncQueueExpanded) syncQueuePanel.scrollIntoView({block:'nearest'});
 }
 
 async function handleSyncQueueListClick(event) {
@@ -1420,62 +1439,23 @@ async function handleSyncQueueListClick(event) {
     return;
   }
 
-  const retryEl = event.target.closest('[data-action="retry"]');
-  if (retryEl?.dataset.id) {
-    retryEl.disabled = true;
-    try {
-      setStatus('statusSaving', 'progress');
-      const summary = await browser.runtime.sendMessage({
-        type: 'RETRY_SYNC_ITEM',
-        id: retryEl.dataset.id,
-      });
-      lastSyncSummary = summary;
-      await renderSyncQueue(summary);
-      await refreshSyncStatus();
-    } catch (error) {
-      console.error('Retry sync item failed:', error);
-      setStatus('statusErrorDetails', 'error', { message: error?.message || String(error) });
-      retryEl.disabled = false;
-    }
-    return;
-  }
-
-  const btn = event.target.closest('[data-action="cancel"]');
-  if (!btn?.dataset.id) return;
-  btn.disabled = true;
+  const button = event.target.closest('button[data-action]');
+  if (!button?.dataset.id) return;
+  const { id, action } = button.dataset;
+  const done = lastSyncSummary.items.find(item => item.id === id)?.status === 'done';
+  if (action === 'cancel' && !await ask(done ? 'confirmDismiss' : 'confirmCancel',
+    done ? 'syncQueueDismiss' : 'syncQueueCancel')) return;
+  button.disabled = true;
   try {
-    const summary = await browser.runtime.sendMessage({
-      type: 'CANCEL_SYNC_ITEM',
-      id: btn.dataset.id,
+    const result = await browser.runtime.sendMessage({
+      type: action === 'retry' ? 'RETRY_SYNC_ITEM' : 'CANCEL_SYNC_ITEM', id,
     });
-    lastSyncSummary = summary;
-    await renderSyncQueue(summary);
-    if (!summary || summary.total === 0) {
-      if (retrySyncBtn) retrySyncBtn.style.display = 'none';
-      setStatus('statusIdle', 'muted');
-      return;
-    }
-    if (retrySyncBtn) {
-      retrySyncBtn.style.display = summary.failed > 0 || summary.pending > 0 ? 'block' : 'none';
-    }
-    if (summary.failed > 0 && summary.pending > 0) {
-      setStatus('statusSyncMixed', 'error', {
-        pending: summary.pending,
-        failed: summary.failed,
-      });
-    } else if (summary.failed > 0) {
-      setStatus('statusSyncFailed', 'error', { n: summary.failed });
-    } else if (summary.pending > 0) {
-      setStatus('statusSyncPending', 'progress', { n: summary.pending });
-    } else if (summary.done > 0) {
-      setStatus('statusSuccess', 'success');
-    } else {
-      setStatus('statusIdle', 'muted');
-    }
+    if (action === 'cancel' && result?.items.some(row => row.id === id)) notify('syncBusy');
+    await refreshSyncStatus();
   } catch (error) {
-    console.error('Cancel sync item failed:', error);
-    btn.disabled = false;
-  }
+    console.error(error);
+    notify('statusError');
+  } finally { button.disabled = false; }
 }
 
 async function handleRetrySync() {
@@ -1493,56 +1473,6 @@ async function handleRetrySync() {
   } finally {
     if (retrySyncBtn) retrySyncBtn.disabled = false;
   }
-}
-
-function loadSettingsForm(settings) {
-  settingsLanguageEl.value = settings.language;
-  settingsGithubTokenEl.value = settings.github.token;
-  settingsGithubOwnerEl.value = settings.github.owner;
-  settingsGithubRepoEl.value = settings.github.repo;
-  settingsGithubBranchEl.value = settings.github.branch;
-  settingsGithubBasePathEl.value = settings.github.basePath;
-  settingsFormatEl.value = settings.outputFormats || 'json+md';
-  settingsCategoriesEl.value = (settings.categories?.length
-    ? settings.categories
-    : DEFAULT_CATEGORIES
-  ).join('\n');
-}
-
-async function handleSaveSettings() {
-  setSettingsStatus('statusSaving', 'progress');
-  const categories = settingsCategoriesEl.value
-    .split('\n')
-    .map((c) => c.trim())
-    .filter(Boolean);
-
-  try {
-    await saveSettings({
-      language: settingsLanguageEl.value,
-      outputFormats: settingsFormatEl.value,
-      categories: categories.length ? categories : DEFAULT_CATEGORIES,
-      github: {
-        token: settingsGithubTokenEl.value.trim(),
-        owner: settingsGithubOwnerEl.value.trim(),
-        repo: settingsGithubRepoEl.value.trim(),
-        branch: settingsGithubBranchEl.value.trim() || 'master',
-        basePath: settingsGithubBasePathEl.value.trim() || 'infoflow-data',
-      },
-    });
-    setSettingsStatus('settingsSaved', 'success');
-
-    currentLanguage = settingsLanguageEl.value;
-    applyTranslations();
-    const updatedSettings = await getSettings();
-    populateCategories(updatedSettings.categories);
-  } catch {
-    setSettingsStatus('settingsError', 'error');
-  }
-}
-
-function setSettingsStatus(key, tone = 'info') {
-  settingsStatusState = { key, tone };
-  applyStatus(settingsStatusEl, key, tone);
 }
 
 function applyStatus(element, key, tone, vars = null) {
@@ -1563,4 +1493,3 @@ function applyStatus(element, key, tone, vars = null) {
   element.dataset.tone = tone;
   element.classList.add('visible');
 }
-

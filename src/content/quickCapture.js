@@ -3,6 +3,7 @@ import browser from 'webextension-polyfill';
 let panel;
 let captureButton;
 let enabled = false;
+export const isPickerEnabled = () => enabled;
 let toasts;
 
 function mount() {

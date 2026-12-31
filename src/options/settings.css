@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light dark;
+  --paper: #fff;
+  --ink: #1c2135;
+  --muted: #596579;
+  --soft: #f5f6fa;
+  --line: #dee3eb;
+  --accent: #5547c7;
+  --tint: #f0eefd;
+  --ok: #087955;
+  --danger: #bc293a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1c1e27; --ink: #f0f1fa; --muted: #afb8cb; --soft: #292c39;
+    --line: #3e4353; --accent: #b7afff; --tint: #373257; --ok: #61d9af; --danger: #ff9aab;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; color: var(--ink); background: var(--paper); font: 13px/1.5 system-ui, "Microsoft YaHei", sans-serif; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button, a { color: var(--muted); cursor: pointer; text-decoration: none; }
+button { border: 0; border-radius: 6px; background: transparent; padding: 6px 8px; }
+button:hover { background: var(--soft); color: var(--ink); }
+a:hover { color: var(--accent); text-decoration: underline; }
+button:disabled { opacity: .6; cursor: default; }
+button.primary { background: #5548c9; color: white; font-weight: 600; min-height: 38px; }
+button.primary:hover { background: #473bb3; }
+textarea, select, input:not([type=checkbox]) {
+  min-width: 0; width: 100%; border: 1px solid var(--line);
+  background: var(--paper); border-radius: 6px; padding: 7px 9px;
+}
+textarea { resize: vertical; display: block; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+[data-tone=error] { color: var(--danger); }
+[data-tone=success] { color: var(--ok); }
+#settings-view { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: center; gap: 12px; padding: 16px; }
+#settings-view .wide { grid-column: 1/-1; }
+#settings-view label { min-width: 0; display: grid; gap: 5px; }
+#settings-view span, #settings-view small { font-size: 12px; color: var(--muted); }
+#settings-view textarea { min-height: 70px; }
+#options-status:empty { display: none; }
+.standalone { padding: 5vh 12px; background: var(--soft); font-size: 14px; }
+.standalone main { max-width: 600px; margin: auto; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.standalone h1 { font-size: 20px; margin: 12px 16px; display: flex; align-items: center; gap: 8px; }
+.standalone #settings-view { gap: 18px; }
+.standalone textarea { min-height: 110px !important; }
+@media (max-width: 460px) { .standalone #settings-view { grid-template-columns: 1fr; } }

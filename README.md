@@ -1,270 +1,115 @@
 # InfoFlow Picker
 
-<div align="center">
+把网页上的文字、图片、来源和备注保存到自己的 GitHub 仓库。支持 Chrome 和 Firefox，可同时生成 Markdown 与 JSON。草稿、分类和同步队列由浏览器管理，无需 AI 服务或自建后端。
 
-![InfoFlow Picker Logo](extension/assets/logo.svg)
+[下载 v0.4.0](https://github.com/shalom-lab/InfoFlow-Picker/releases/tag/v0.4.0) · [安装与配置](#安装与配置) · [使用指南](#使用指南) · [开发与发布](#开发与发布)
 
-**一个强大的浏览器扩展，帮助您轻松收集网页内容并同步到 GitHub**
+## v0.4.0 更新
 
-[![Chrome Web Store](https://img.shields.io/badge/Chrome-Extension-green?logo=google-chrome)](https://chrome.google.com/webstore)
-[![Firefox Add-ons](https://img.shields.io/badge/Firefox-Add--on-orange?logo=firefox)](https://addons.mozilla.org/)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+- **更紧凑的采集弹窗**　常用分类可以直接点选，来源可编辑，备注按需展开。支持浅色与深色界面、中英文切换。
+- **草稿保护**　重开弹窗优先恢复草稿。新选区不会自动覆盖旧正文，剪贴板内容由你主动粘贴。
+- **快捷保存与撤销**　弹窗内按 `Ctrl + Enter` 保存，macOS 也支持 `⌘ + Enter`。弹窗和网页快捷保存都有 5 秒撤销时间。
+- **多图编辑**　拖动排序，点击星标设主图，单独移除或放大预览。
+- **最近保存**　查看同步进度、复制正文、打开来源或仓库文件。遇到相同正文和来源时会提醒，仍可继续保存。
+- **设置修复**　弹窗和独立设置页共用同一份上传格式配置。
 
-</div>
+<p align="center">
+  <img src="docs/popup-0.4.0.png" alt="InfoFlow Picker 0.4.0 采集弹窗，包含来源、正文、图片、备注和快捷分类" width="360">
+</p>
 
-## ✨ 功能特性
+**从 0.3.0 升级**　原有的七个 JSON 字段、Markdown 排版和图片目录保持兼容，无需迁移仓库文件。请原地更新扩展，避免卸载时丢失本地草稿和待同步任务。
 
-### 📝 文本采集
-- **选中文本保存**：在网页中选中文本，点击扩展图标即可快速保存
-- **自动填充**：自动获取选中内容和当前页面 URL
-- **分类管理**：支持自定义分类，便于组织和管理内容
+## 安装与配置
 
-### 🖼️ 图片采集
-- **右键保存图片**：右键点击网页中的图片，选择保存选项
-- **手动上传图片**：在文本采集界面也可以手动选择并上传图片
-- **智能处理**：自动处理跨域图片，支持多种图片格式（统一转换为 PNG）
+### 加载扩展
 
-### 📋 备注功能
-- **添加备注**：为每条记录添加个人备注和说明
-- **完整信息**：保存内容、分类、来源链接、图片和备注的完整信息
+从 [GitHub Releases](https://github.com/shalom-lab/InfoFlow-Picker/releases/latest) 下载对应浏览器的 ZIP 并解压。发布包沿用 `InfoFlow-Extractor` 文件名前缀。使用源码时，请先按下方步骤构建。
 
-### 💾 多格式保存
-- **JSON + Markdown**：默认同时保存两种格式（推荐）
-- **仅 JSON**：只保存 JSON 格式
-- **仅 Markdown**：只保存 Markdown 格式
-- **灵活配置**：在设置中自由选择保存格式
+| 浏览器 | 安装方式 | 从源码构建后的目录 |
+| --- | --- | --- |
+| Chrome | 打开 `chrome://extensions/`，启用开发者模式，选择「加载已解压的扩展程序」，选中包含 `manifest.json` 的文件夹 | `dist/chrome` |
+| Firefox | 打开 `about:debugging#/runtime/this-firefox`，选择「临时载入附加组件」，打开解压目录中的 `manifest.json` | `dist/firefox` |
 
-### 🌐 国际化支持
-- **多语言界面**：支持中文和英文
-- **界面切换**：可在设置中随时切换语言
+### 连接 GitHub
 
-### 🎨 美观界面
-- **现代化设计**：简洁美观的用户界面
-- **图标增强**：丰富的图标提示，提升使用体验
-- **响应式交互**：流畅的动画和交互效果
+1. 准备一个已有分支的 GitHub 仓库。在 [GitHub Token 设置](https://github.com/settings/tokens) 创建可向目标仓库写入内容的访问令牌。
+2. 打开扩展，点击 **配置 GitHub** 或右上角的设置按钮。填入令牌、仓库拥有者、仓库名称和实际分支名。分支默认值为 `master`，如果你的分支是 `main`，请改为 `main`。
+3. 选择基础路径和上传格式。默认路径为 `infoflow-data`，默认同时生成 JSON 和 Markdown，也可只选其一。
+4. 每行填写一个分类，点击 **保存设置**。弹窗右上角的 GitHub 图标可以直接打开数据仓库。
 
-## 🚀 快速开始
+令牌保存在当前浏览器的本地扩展存储中，不参与浏览器设置同步。采集内容会上传至你指定的仓库，保存前请确认仓库的可见性。
 
-### 安装扩展
+## 使用指南
 
-#### Chrome
-1. 下载或克隆本项目
-2. 打开 Chrome，访问 `chrome://extensions/`
-3. 开启"开发者模式"
-4. 点击"加载已解压的扩展程序"
-5. 选择项目的 `dist/chrome` 目录
+| 想做什么 | 操作 |
+| --- | --- |
+| 快速收藏选中文字 | 按 `Alt + S`，保存到上次使用的分类。首次使用或原分类不存在时，使用列表第一项 |
+| 直接指定分类 | 选中文字后右键选择「保存至…」 |
+| 连续采集当前页面 | 点击弹窗顶部的「划词」，选中文字后点击浮动按钮。刷新页面后需重新开启 |
+| 编辑后保存 | 打开弹窗或右键选择「编辑后保存…」，修改正文、来源、分类或备注，然后点击「保存」 |
+| 查找分类 | 超过三个分类时，点击放大镜搜索，按回车选择第一个匹配项 |
+| 只保存图片 | 右键采集网页图片，或在弹窗中选择、粘贴图片。正文可以留空 |
 
-#### Firefox
-1. 下载或克隆本项目
-2. 打开 Firefox，访问 `about:debugging#/runtime/this-firefox`
-3. 点击"临时载入附加组件"
-4. 选择项目的 `dist/firefox` 目录中的 `manifest.json` 文件
+### 草稿与图片
 
-### 配置 GitHub
+已有草稿时，点击 **使用当前选区** 可以切换到新内容。替换前会请你确认，原草稿的备注和图片也会一起替换。网页快捷保存独立处理选区和网址，不会合并弹窗草稿。
 
-1. **获取 GitHub Token**
-   - 访问 [GitHub Settings > Developer settings > Personal access tokens](https://github.com/settings/tokens)
-   - 点击 "Generate new token (classic)"
-   - 勾选 `repo` 权限
-   - 复制生成的 token（格式：`ghp_xxx`）
+多图时点击缩略图切换选中状态，拖动调整顺序。星标用于指定主图，放大镜用于预览，叉号用于移除单张图片。仅选中的图片会上传。
 
-2. **配置扩展设置**
-   - 点击扩展图标
-   - 点击右上角的设置按钮（⚙️）
-   - 填写以下信息：
-     - **GitHub Token**：粘贴您的 token
-     - **仓库拥有者**：您的 GitHub 用户名或组织名
-     - **仓库名称**：目标仓库名称
-     - **分支**：默认分支（通常是 `main` 或 `master`）
-     - **基础路径**：文件保存的基础路径（如 `infoflow-data`）
-     - **上传格式**：选择保存格式（推荐：JSON + Markdown）
-     - **分类**：每行一个分类名称
-   - 点击"保存设置"
+手动选择或粘贴的图片超过 2 MiB 时，扩展会尝试转为相同尺寸的 JPEG，仅在文件变小时采用。需要保留原始格式、透明背景或动图时，请勾选 **保留原图**。部分网站会限制图片下载，遇到失败时可以改用本地文件。
 
-## 📖 使用指南
+### 同步与重试
 
-### 快速保存选中文字（0.3.0）
+- **已保存到本地** 表示任务已进入本地队列。可在 5 秒内撤销，关闭弹窗后仍会继续同步。
+- **最近保存** 展示待处理的任务和最近 10 条成功记录。重复提醒只检查本地记录中同一仓库、同一分支下的相同正文与来源，不扫描整个 GitHub 仓库。
+- **同步失败** 时，展开记录查看原因并重试。离线任务会保留，重启后继续处理。更换仓库或分支前请等待旧任务完成，否则需要切回原目标重试。
+- 清除已完成的记录只会移除本地历史。取消尚未上传的任务会丢弃对应的本地队列内容和图片。
 
-先配好 GitHub 仓库和分类。快捷保存只采集选中文字和当前网址，不读取剪贴板，也不会把已有草稿合并进来。
+## 数据格式
 
-- 按 **Alt + S**，保存到上次使用的分类。首次使用或旧分类已移除时采用列表第一项。如快捷键冲突，可在浏览器的扩展快捷键设置中重新指定。
-- 右键选择 **保存至…** 可直接指定分类。选择 **编辑后保存…** 可补充图片或备注。
-- 点击插件弹窗右上角 **✦**，可在当前网页开启或关闭划词按钮。刷新页面后需重新开启。
+例如，保存一条带图的 `Insight` 笔记后，仓库中的文件如下。
 
-看到「已存至本地」后有 5 秒可撤销，再开始后台同步。弹窗中的普通保存会立即排队同步。离线时任务保留，重启后继续处理。若更改仓库或分支，请先同步完旧任务，或切回原目标重试。
-
-### 保存文本内容
-
-1. 在网页中选中您想要保存的文本
-2. 点击浏览器工具栏中的扩展图标
-3. 检查并编辑内容、分类、链接等信息
-4. 可选：添加图片或备注
-5. 点击"保存到 GitHub"
-
-### 保存图片
-
-**方法一：右键保存**
-1. 在网页中右键点击图片
-2. 选择扩展的保存选项
-3. 填写分类、备注等信息
-4. 点击"保存到 GitHub"
-
-**方法二：手动上传**
-1. 选中文本后打开扩展
-2. 点击"选择图片"按钮
-3. 从本地选择图片文件
-4. 填写其他信息并保存
-
-### 文件保存结构
-
-```
-{base-path}/
-├── {category}/
-│   ├── 20240101120000-abc123.json
-│   └── 20240101120000-abc123.md
+```text
+infoflow-data/
+├── Insight/
+│   ├── 2026-09-30T04-05-06-789Z-abc123.json
+│   └── 2026-09-30T04-05-06-789Z-abc123.md
 └── Images/
-    └── {category}/
-        └── 20240101120000-abc123.png
+    └── Insight/
+        └── 2026-09-30T04-05-06-789Z-abc123-0.png
 ```
-
-- **数据文件**：保存在 `{base-path}/{category}/` 目录下
-- **图片文件**：保存在 `{base-path}/Images/{category}/` 目录下
-- **文件命名**：`时间戳-随机后缀.扩展名`
-
-## 🛠️ 开发
-
-### 环境要求
-
-- Node.js >= 16
-- npm >= 8
-
-### 安装依赖
-
-```bash
-npm install
-```
-
-### 构建项目
-
-```bash
-# 构建所有平台
-npm run build
-
-# 仅构建 Chrome 版本
-npm run build:chrome
-
-# 仅构建 Firefox 版本
-npm run build:firefox
-```
-
-### 本地性能对照
-
-参阅 [0.3.0 性能与兼容性验证](docs/benchmark-0.3.0.md)。在含旧提交 `51f42bf` 的工作区运行 `npm run benchmark`，需要 Git、tar、Playwright 和 Chromium。可通过 `PLAYWRIGHT_MODULE` 指定 Playwright 模块 URL，通过 `CHROME_PATH` 指定 Chromium 可执行文件。测试使用临时浏览器配置和模拟 GitHub 接口。可用 `PICKER_RTT` 调整每次请求延迟（毫秒），`PICKER_ROUNDS` 调整轮数。
-
-### 开发模式
-
-```bash
-npm run dev
-```
-
-### 项目结构
-
-```
-InfoFlow-Picker/
-├── extension/          # 扩展资源文件
-│   ├── assets/        # 图标和资源
-│   └── manifest.*.json # 平台特定的 manifest
-├── src/               # 源代码
-│   ├── background/    # 后台脚本（Service Worker）
-│   ├── content/       # 内容脚本
-│   ├── popup/         # 弹出窗口界面
-│   ├── options/        # 设置页面
-│   ├── i18n/          # 国际化文件
-│   └── utils/         # 工具函数
-├── dist/              # 构建输出
-│   ├── chrome/        # Chrome 版本
-│   └── firefox/       # Firefox 版本
-└── scripts/           # 构建脚本
-```
-
-## 🔧 技术栈
-
-- **Manifest V3**：使用最新的扩展 API
-- **ESBuild**：快速构建工具
-- **WebExtension Polyfill**：跨浏览器兼容
-- **GitHub API**：文件上传和管理
-- **Canvas API**：图片处理和转换
-
-## 📝 数据格式
-
-当前实现的完整格式请参阅 [GitHub 采集数据格式规范](docs/github-data-format.md)，涵盖字段、文件命名、多图引用和上传行为。下方为旧版简化示例，存在差异时以规范文档为准。
-
-### JSON 格式
 
 ```json
 {
-  "content": "选中的文本内容",
-  "category": "技术",
-  "url": "https://example.com/page",
-  "image": "Images/技术/20240101120000-abc123.png",
-  "notes": "个人备注",
-  "timestamp": "2024-01-01T12:00:00Z"
+  "category": "Insight",
+  "url": "https://example.org/notes",
+  "content": "好的笔记应该保留当时的上下文，让未来的自己也能读懂。",
+  "notes": "整理读书笔记时参考",
+  "image": "../Images/Insight/2026-09-30T04-05-06-789Z-abc123-0.png",
+  "images": [
+    "../Images/Insight/2026-09-30T04-05-06-789Z-abc123-0.png"
+  ],
+  "savedAt": "2026-09-30T04:05:06.789Z"
 }
 ```
 
-### Markdown 格式
+`image` 指向主图，`images` 按上传顺序包含全部选中图片。无图时分别为 `""` 和 `[]`。Markdown 将主图排在图库首位。详见 [GitHub 采集数据格式规范](docs/github-data-format.md)。
 
-```markdown
-# 技术
+## 开发与发布
 
-**来源**：https://example.com/page
+使用与 GitHub Actions 一致的 Node.js 22 环境。
 
-**内容**：
-选中的文本内容
-
-**备注**：
-个人备注
-
-![图片](Images/技术/20240101120000-abc123.png)
+```bash
+npm ci
+npm test
+npm run build
 ```
 
-## ⚠️ 注意事项
+可用 `npm run build:chrome` 或 `npm run build:firefox` 单独构建，用 `npm run dev` 监听源码变化。Chrome 使用 Manifest V3，Firefox 使用 Manifest V2。
 
-1. **GitHub Token 安全**
-   - Token 仅保存在本地浏览器中
-   - 不会通过浏览器同步功能同步
-   - 请妥善保管您的 Token
+- [本地性能与兼容性验证](docs/benchmark-0.3.0.md) 记录了 0.3.0 的基准。运行 `npm run benchmark` 需要 Git、tar、Playwright、Chromium 和历史提交 `51f42bf`。可用 `PLAYWRIGHT_MODULE` 指定 Playwright 模块 URL，用 `CHROME_PATH` 指定浏览器路径。
+- 推送 `v*` 标签会同时触发 [Release](.github/workflows/release.yml) 和 [Publish to Web Stores](.github/workflows/publish-stores.yml)。前者发布 Chrome 与 Firefox 下载包，后者向 Chrome Web Store 上传并提交发布。Firefox 商店不在自动提交流程中。
 
-2. **跨域图片限制**
-   - 某些跨域图片可能无法直接获取（CORS 限制）
-   - 扩展会尝试多种方法获取图片数据
-   - 如果预览失败，保存时仍会尝试从 URL 直接下载
+## 贡献与许可
 
-3. **GitHub API 限制**
-   - 注意 GitHub API 的速率限制
-   - 常规多文件记录用 GraphQL 一次提交，单文件、大记录等走逐文件上传。详见[写入行为](docs/github-data-format.md#7-github-写入行为)。
-   - 待上传任务自动从旧队列迁入 IndexedDB。请原地更新扩展，避免卸载导致本地数据丢失。
-
-## 🤝 贡献
-
-欢迎提交 Issue 和 Pull Request！
-
-## 📄 许可证
-
-MIT License
-
-## 🙏 致谢
-
-- [InfoFlow](https://github.com/shalom-lab/InfoFlow) - 灵感来源
-- 所有贡献者和用户
-
----
-
-<div align="center">
-
-**如果这个项目对您有帮助，请给个 ⭐ Star！**
-
-Made with ❤️ by the InfoFlow Picker team
-
-</div>
-
+欢迎提交 [Issue](https://github.com/shalom-lab/InfoFlow-Picker/issues) 和 Pull Request。项目灵感来自 [InfoFlow](https://github.com/shalom-lab/InfoFlow)，采用 MIT License。

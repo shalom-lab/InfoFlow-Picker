@@ -81,7 +81,7 @@ test('page image URLs still download unchanged', async (t) => {
 
 const popup = readFileSync(new URL('../src/popup/index.js', import.meta.url), 'utf8');
 const pickerSource = popup.slice(popup.indexOf('function getImagesPayloadForSave('), popup.indexOf('function handleImageSelect('));
-const previewSource = popup.slice(popup.indexOf('async function imagePayloadToPreviewSrc('), popup.indexOf('async function loadSourceUrl('));
+const previewSource = popup.slice(popup.indexOf('async function imagePayloadToPreviewSrc('), popup.indexOf('function loadSourceUrl('));
 
 test('mixed local, pasted and extracted images preserve selection, primary image and queue previews', async () => {
   const context = vm.createContext({
